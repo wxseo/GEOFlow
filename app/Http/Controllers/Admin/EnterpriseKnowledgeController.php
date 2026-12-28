@@ -12,6 +12,7 @@ use App\Services\GeoFlow\EnterpriseKnowledgeAiExecutionGuard;
 use App\Services\GeoFlow\EnterpriseKnowledgeDraftService;
 use App\Services\GeoFlow\KnowledgeSourceParser;
 use App\Support\AdminWeb;
+use App\Support\GeoFlow\TaskQueueLane;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
@@ -67,8 +68,11 @@ class EnterpriseKnowledgeController extends Controller
             'description' => ['nullable', 'string', 'max:1000'],
             'content' => ['nullable', 'string'],
             'enterprise_files' => ['nullable', 'array', 'max:10'],
-            'enterprise_files.*' => ['file', File::types(['txt', 'md', 'markdown', 'docx'])->max(8 * 1024)],
+            'enterprise_files.*' => ['file', File::types(['txt', 'md', 'markdown', 'docx', 'pdf', 'pptx'])->extensions(['txt', 'md', 'markdown', 'docx', 'pdf', 'pptx'])->max(8 * 1024)],
         ], [
+            'enterprise_files.*.mimes' => __('admin.knowledge_bases.error.file_type_invalid'),
+            'enterprise_files.*.extensions' => __('admin.knowledge_bases.error.file_type_invalid'),
+            'enterprise_files.*.max' => __('admin.knowledge_bases.error.file_too_large'),
             'enterprise_files.max' => __('admin.enterprise_knowledge.error.files_limit'),
         ]);
 
@@ -141,7 +145,7 @@ class EnterpriseKnowledgeController extends Controller
                 return $project;
             });
 
-            GenerateEnterpriseKnowledgeDraftJob::dispatch((int) $project->id)->onQueue('geoflow');
+            GenerateEnterpriseKnowledgeDraftJob::dispatch((int) $project->id)->onQueue(TaskQueueLane::queueFor(TaskQueueLane::GENERATION));
 
             return redirect()
                 ->route('admin.enterprise-knowledge.show', ['projectId' => (int) $project->id])

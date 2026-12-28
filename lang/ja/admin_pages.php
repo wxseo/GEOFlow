@@ -1,10 +1,27 @@
 <?php
 
 return [
+    'topics' => '特集管理',
+    'topic_create' => '特集を作成',
+    'topic_articles' => '特集の記事を選択',
+    'topic_settings' => '特集設定',
+    'topic_batch_create' => '特集を一括作成',
+    'topic_batch_detail' => '特集バッチの詳細',
+    'topic_run_detail' => '特集生成の記録',
+    'topic_path' => '特集URL',
+    'topic_edit' => '特集を編集',
+    'topic_preview' => '特集プレビュー',
+    'topic_history' => '特集のバージョン履歴',
+    'topic_revision_preview' => '特集バージョンのプレビュー',
+
     'theme_package_upload' => 'テーマをインポート',
     'theme_package_inspection' => 'テーマパッケージを確認',
     'theme_package_preview' => 'テーマをプレビュー',
 
+    'projects' => 'プロジェクト管理',
+    'project_create' => 'プロジェクト作成',
+    'project_detail' => 'プロジェクト詳細',
+    'project_edit' => 'プロジェクト編集',
     'ai_workspace' => 'AI ワークスペース',
     'operations_dashboard' => '運用ダッシュボード',
     'analytics' => 'データセンター',
@@ -13,6 +30,7 @@ return [
     'ai_visibility' => 'AI 可視性',
     'lead_analytics' => 'リード分析',
     'distribution_analytics' => '配信分析',
+    'link_pool' => '内部リンク配信',
     'tasks' => 'タスク管理',
     'task_workers' => 'Worker 監視',
     'task_jobs' => 'タスク履歴',
@@ -108,5 +126,11 @@ return [
     'admin_user_edit' => '管理者編集',
     'activity_logs' => '操作ログ',
     'api_tokens' => 'API トークン',
+    'city_subsites' => '都市サブサイト',
+    'city_subsite_settings' => '都市サブサイト設定',
+    'city_subsite_detail' => '都市サブサイト詳細',
+    'subsite_contents' => 'サブサイトコンテンツ',
+    'subsite_content_edit' => 'サブサイト記事編集',
+    'subsite_intro_edit' => '都市紹介編集',
     'not_found' => 'ページが見つかりません',
 ];

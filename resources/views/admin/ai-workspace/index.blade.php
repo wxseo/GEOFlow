@@ -13,7 +13,11 @@
     data-conversations-url="{{ \App\Support\AdminWeb::routePath('admin.ai-workspace.conversations.index') }}"
     data-conversation-url-template="{{ \App\Support\AdminWeb::routePath('admin.ai-workspace.conversations.show', ['conversation' => '__ID__']) }}"
     data-message-url-template="{{ \App\Support\AdminWeb::routePath('admin.ai-workspace.messages.store', ['conversation' => '__ID__']) }}"
-    data-update-url-template="{{ \App\Support\AdminWeb::routePath('admin.ai-workspace.conversations.update', ['conversation' => '__ID__']) }}">
+    data-update-url-template="{{ \App\Support\AdminWeb::routePath('admin.ai-workspace.conversations.update', ['conversation' => '__ID__']) }}"
+    data-interaction-resolve-url-template="{{ \App\Support\AdminWeb::routePath('admin.ai-workspace.interactions.resolve', ['conversation' => '__ID__', 'interaction' => '__INTERACTION__']) }}"
+    data-protected-action-url-template="{{ \App\Support\AdminWeb::routePath('admin.ai-workspace.protected-actions.execute', ['conversation' => '__ID__', 'interaction' => '__INTERACTION__']) }}"
+    data-attachment-upload-url-template="{{ \App\Support\AdminWeb::routePath('admin.ai-workspace.attachments.store', ['conversation' => '__ID__']) }}"
+    data-steer-url-template="{{ \App\Support\AdminWeb::routePath('admin.ai-workspace.conversations.steer', ['conversation' => '__ID__']) }}">
     <script type="application/json" data-ai-labels>{!! \Illuminate\Support\Js::encode($aiWorkspaceLabels) !!}</script>
 
     <div class="gf-ai-help__shell">
@@ -51,7 +55,9 @@
                             @if ($assistantConnection['test_url'])
                                 <button type="button" data-ai-connection-check data-test-url="{{ $assistantConnection['test_url'] }}" disabled>{{ __('admin.ai_workspace.connection_check') }}</button>
                             @endif
-                            <a href="{{ \App\Support\AdminWeb::routePath('admin.ai-models.index') }}">{{ __('admin.ai_workspace.connection_settings') }}</a>
+                            @if ($assistantConnection['settings_url'])
+                                <a href="{{ $assistantConnection['settings_url'] }}" @if(str_contains($assistantConnection['settings_url'], '#site-settings-ai-workspace')) data-ai-runtime-settings @endif>{{ $assistantConnection['settings_label'] }}</a>
+                            @endif
                         </div>
                     </div>
                 @endunless

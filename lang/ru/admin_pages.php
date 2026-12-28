@@ -1,10 +1,27 @@
 <?php
 
 return [
+    'topics' => 'Управление подборками',
+    'topic_create' => 'Создать подборку',
+    'topic_articles' => 'Выбрать статьи подборки',
+    'topic_settings' => 'Настройки подборок',
+    'topic_batch_create' => 'Создать пакет подборок',
+    'topic_batch_detail' => 'Детали пакета подборок',
+    'topic_run_detail' => 'Генерация подборки',
+    'topic_path' => 'Адрес подборки',
+    'topic_edit' => 'Редактировать подборку',
+    'topic_preview' => 'Предпросмотр подборки',
+    'topic_history' => 'История версий подборки',
+    'topic_revision_preview' => 'Предпросмотр версии подборки',
+
     'theme_package_upload' => 'Импорт темы',
     'theme_package_inspection' => 'Проверка пакета темы',
     'theme_package_preview' => 'Предпросмотр темы',
 
+    'projects' => 'Проекты',
+    'project_create' => 'Создать проект',
+    'project_detail' => 'Детали проекта',
+    'project_edit' => 'Редактировать проект',
     'ai_workspace' => 'Рабочая область ИИ',
     'operations_dashboard' => 'Операции',
     'analytics' => 'Центр данных',
@@ -13,6 +30,7 @@ return [
     'ai_visibility' => 'Видимость в ИИ',
     'lead_analytics' => 'Аналитика лидов',
     'distribution_analytics' => 'Аналитика публикаций',
+    'link_pool' => 'Кампании внутренних ссылок',
     'tasks' => 'Управление задачами',
     'task_workers' => 'Мониторинг Worker',
     'task_jobs' => 'История задач',
@@ -108,5 +126,11 @@ return [
     'admin_user_edit' => 'Изменить администратора',
     'activity_logs' => 'Журнал действий',
     'api_tokens' => 'API-токены',
+    'city_subsites' => 'Городские подсайты',
+    'city_subsite_settings' => 'Настройки городских подсайтов',
+    'city_subsite_detail' => 'Карточка городского подсайта',
+    'subsite_contents' => 'Контент подсайтов',
+    'subsite_content_edit' => 'Редактирование статьи подсайта',
+    'subsite_intro_edit' => 'Описание города',
     'not_found' => 'Страница не найдена',
 ];

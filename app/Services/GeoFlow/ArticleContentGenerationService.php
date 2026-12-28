@@ -21,22 +21,28 @@ final class ArticleContentGenerationService
     public function __construct(
         private readonly ApiKeyCrypto $apiKeyCrypto,
         private readonly AiUsageQuotaService $usageQuota,
+        private readonly ArticleGenerationDiagnostics $diagnostics,
     ) {}
 
-    public function generate(AiModel $aiModel, string $prompt, ?Closure $beforeProvider = null): AgentResponse
+    public function generate(AiModel $aiModel, string $prompt, ?Closure $beforeProvider = null, ?string $instructions = null, ?int $providerTimeout = null, array $diagnosticContext = []): AgentResponse
     {
-        [$agent, $providerName, $modelId, $providerUrl] = $this->resolveRuntime($aiModel, 'article_content');
+        [$agent, $providerName, $modelId, $providerUrl] = $this->resolveRuntime($aiModel, 'article_content', $instructions);
 
         $reservation = $this->reserveDailyUsage($aiModel);
         if ($reservation === null) {
             throw new RuntimeException('AI 模型不可用或已达到今日调用上限');
         }
 
+        $startedAt = null;
         try {
             $beforeProvider?->__invoke($aiModel);
-            $response = $agent->prompt($prompt, [], $providerName, $modelId);
+            $startedAt = hrtime(true);
+            $response = $agent->prompt($prompt, [], $providerName, $modelId, $providerTimeout);
         } catch (Throwable $exception) {
             $this->releaseDailyUsage($reservation);
+            if ($startedAt !== null) {
+                $this->diagnostics->failure($aiModel, $exception, $this->maxTokens($aiModel), $providerTimeout ?? $this->providerTimeoutSeconds(), $startedAt, $diagnosticContext);
+            }
 
             throw new RuntimeException(
                 'AI 生成失败: '.OpenAiRuntimeProvider::normalizeApiException($exception, $providerUrl),
@@ -47,6 +53,7 @@ final class ArticleContentGenerationService
 
         $normalized = OpenAiRuntimeProvider::normalizeGeneratedText($response->text);
         $content = ArticleReasoningFilter::clean($normalized);
+        $this->diagnostics->response($aiModel, $response, $response->text, $content, $this->maxTokens($aiModel), $providerTimeout ?? $this->providerTimeoutSeconds(), $startedAt, $diagnosticContext);
         if ($content !== $normalized) {
             $response->text = $content;
         }
@@ -209,7 +216,14 @@ final class ArticleContentGenerationService
             return $configured;
         }
 
-        return max(256, (int) config('geoflow.content_max_tokens', 16384));
+        $default = max(256, (int) config('geoflow.content_max_tokens', 16384));
+        $host = strtolower((string) parse_url((string) $aiModel->api_url, PHP_URL_HOST));
+        if ($host === 'open.bigmodel.cn' && trim((string) $aiModel->model_id) === 'glm-x-preview-f') {
+            // Preview reasoning can consume the 16K budget before any article content is returned.
+            return max(32768, $default);
+        }
+
+        return $default;
     }
 
     public function providerTimeoutSeconds(): int
@@ -248,7 +262,7 @@ final class ArticleContentGenerationService
     /**
      * @return array{MarkdownContentWriterAgent, string, string, string}
      */
-    private function resolveRuntime(AiModel $aiModel, string $registrySlot): array
+    private function resolveRuntime(AiModel $aiModel, string $registrySlot, ?string $instructions = null): array
     {
         $providerUrl = OpenAiRuntimeProvider::resolveChatBaseUrl((string) ($aiModel->api_url ?? ''));
         if ($providerUrl === '') {
@@ -272,7 +286,7 @@ final class ArticleContentGenerationService
             && str_starts_with(strtolower($modelId), 'minimax-m');
 
         return [
-            new MarkdownContentWriterAgent(maxTokens: $this->maxTokens($aiModel), separateReasoning: $separateReasoning),
+            new MarkdownContentWriterAgent(instructions: $instructions ?? '你是专业文章写作助手，请输出高质量、可发布的 Markdown 文章。最终文章禁止出现 [K1]、[K2][K3] 等内部证据编号、引用占位符或编号引用标记；需要说明依据时使用自然语言。', maxTokens: $this->maxTokens($aiModel), separateReasoning: $separateReasoning),
             $providerName,
             $modelId,
             $providerUrl,

@@ -3,12 +3,17 @@
 namespace App\Support;
 
 use App\Models\Admin;
+use App\Services\Admin\AdminAuthorizationService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Str;
 
 final class AdminUiRegistry
 {
     public const RECENT_SESSION_KEY = 'geoflow.admin_ui_v3.recent';
+
+    public function __construct(
+        private readonly AdminAuthorizationService $authorization,
+    ) {}
 
     /**
      * Canonical descriptors for navigation, active state, shell classification
@@ -25,6 +30,11 @@ final class AdminUiRegistry
                 'patterns' => ['admin.ai-workspace', 'admin.ai-workspace.*'], 'recent_tone' => 'blue',
             ],
             [
+                'key' => 'projects', 'group' => 'data', 'label_key' => 'admin.nav.projects',
+                'icon' => 'folder-kanban', 'route' => 'admin.projects.index', 'protected' => false,
+                'patterns' => ['admin.projects.*'], 'recent_tone' => 'blue',
+            ],
+            [
                 'key' => 'dashboard', 'group' => 'data', 'label_key' => 'admin.nav.data_center',
                 'icon' => 'chart-no-axes-combined', 'route' => 'admin.analytics', 'protected' => false,
                 'patterns' => ['admin.dashboard', 'admin.analytics', 'admin.analytics.*'], 'recent_tone' => 'blue',
@@ -37,7 +47,7 @@ final class AdminUiRegistry
             [
                 'key' => 'articles', 'group' => 'content', 'label_key' => 'admin.nav.articles',
                 'icon' => 'file-text', 'route' => 'admin.articles.index', 'protected' => false,
-                'patterns' => ['admin.articles.*', 'admin.manual-publications.*'], 'recent_tone' => 'violet',
+                'patterns' => ['admin.articles.*', 'admin.topics.*', 'admin.subsite-contents.*', 'admin.manual-publications.*'], 'recent_tone' => 'violet',
             ],
             [
                 'key' => 'materials', 'group' => 'content', 'label_key' => 'admin.nav.materials',
@@ -53,6 +63,11 @@ final class AdminUiRegistry
                 'key' => 'distribution', 'group' => 'distribution', 'label_key' => 'admin.nav.distribution',
                 'icon' => 'radio-tower', 'route' => 'admin.distribution.index', 'protected' => true,
                 'patterns' => ['admin.distribution.*'], 'recent_tone' => 'violet',
+            ],
+            [
+                'key' => 'link_pool', 'group' => 'distribution', 'label_key' => 'admin.nav.link_pool',
+                'icon' => 'link-2', 'route' => 'admin.link-pool.overview', 'protected' => false,
+                'patterns' => ['admin.link-pool.*'], 'recent_tone' => 'blue',
             ],
             [
                 'key' => 'ai_config', 'group' => 'system', 'label_key' => 'admin.nav.ai_config',
@@ -79,8 +94,8 @@ final class AdminUiRegistry
     private function settingsSections(): array
     {
         return [
-            ['key' => 'site', 'label_key' => 'admin.ui_v3.settings_site_brand', 'route' => 'admin.site-settings.index', 'patterns' => ['admin.site-settings.index'], 'protected' => false],
-            ['key' => 'theme', 'label_key' => 'admin.ui_v3.settings_home_theme', 'route' => 'admin.site-settings.homepage-modules.edit', 'patterns' => ['admin.site-settings.homepage*', 'admin.site-settings.theme-replications.*', 'admin.site-settings.theme-packages.*', 'admin.site-theme-replications.*'], 'protected' => false],
+            ['key' => 'site', 'label_key' => 'admin.ui_v3.settings_site_brand', 'route' => 'admin.site-settings.index', 'patterns' => ['admin.site-settings.index', 'admin.site-settings.friend-links.*', 'admin.url-changes.*'], 'protected' => false],
+            ['key' => 'theme', 'label_key' => 'admin.ui_v3.settings_home_theme', 'route' => 'admin.site-settings.homepage-modules.edit', 'patterns' => ['admin.site-settings.homepage*', 'admin.site-settings.themes.*', 'admin.site-settings.theme-replications.*', 'admin.site-settings.theme-packages.*', 'admin.site-theme-replications.*'], 'protected' => false],
             ['key' => 'forms', 'label_key' => 'admin.ui_v3.settings_forms_leads', 'route' => 'admin.lead-forms.index', 'patterns' => ['admin.lead-forms.*', 'admin.leads.*'], 'protected' => false],
             ['key' => 'users', 'label_key' => 'admin.ui_v3.users_permissions', 'route' => 'admin.admin-users.index', 'patterns' => ['admin.admin-users.*', 'admin.api-tokens.*'], 'protected' => true],
             ['key' => 'security', 'label_key' => 'admin.ui_v3.security_audit', 'route' => 'admin.security-settings.index', 'patterns' => ['admin.security-settings.*', 'admin.site-settings.sensitive-words', 'admin.admin-activity-logs'], 'protected' => false],
@@ -125,6 +140,10 @@ final class AdminUiRegistry
     {
         return [
             'admin.ai-workspace' => ['key' => 'ai_workspace', 'icon' => 'sparkles', 'body_heading' => 'content'],
+            'admin.projects.index' => ['key' => 'projects', 'icon' => 'folder-kanban', 'body_heading' => 'hidden'],
+            'admin.projects.create' => ['key' => 'project_create', 'icon' => 'folder-plus', 'body_heading' => 'hidden'],
+            'admin.projects.show' => ['key' => 'project_detail', 'icon' => 'folder-kanban', 'body_heading' => 'content'],
+            'admin.projects.edit' => ['key' => 'project_edit', 'icon' => 'folder-cog', 'body_heading' => 'hidden'],
             'admin.dashboard' => ['key' => 'operations_dashboard', 'icon' => 'layout-dashboard', 'body_heading' => 'hidden'],
             'admin.analytics' => ['key' => 'analytics', 'icon' => 'chart-no-axes-combined', 'body_heading' => 'hidden'],
             'admin.analytics.content' => ['key' => 'content_analytics', 'icon' => 'file-text', 'body_heading' => 'hidden'],
@@ -132,6 +151,15 @@ final class AdminUiRegistry
             'admin.analytics.ai-visibility' => ['key' => 'ai_visibility', 'icon' => 'eye', 'body_heading' => 'hidden'],
             'admin.analytics.leads' => ['key' => 'lead_analytics', 'icon' => 'users-round', 'body_heading' => 'hidden'],
             'admin.analytics.distribution' => ['key' => 'distribution_analytics', 'icon' => 'radio-tower', 'body_heading' => 'hidden'],
+            'admin.link-pool.overview' => ['key' => 'link_pool', 'icon' => 'link-2', 'body_heading' => 'hidden'],
+            'admin.link-pool.targets' => ['key' => 'link_pool', 'icon' => 'link-2', 'body_heading' => 'hidden'],
+            'admin.link-pool.import.form' => ['key' => 'link_pool', 'icon' => 'link-2', 'body_heading' => 'hidden'],
+            'admin.link-pool.campaigns.index' => ['key' => 'link_pool', 'icon' => 'link-2', 'body_heading' => 'hidden'],
+            'admin.link-pool.campaigns.create' => ['key' => 'link_pool', 'icon' => 'link-2', 'body_heading' => 'hidden'],
+            'admin.link-pool.campaigns.edit' => ['key' => 'link_pool', 'icon' => 'link-2', 'body_heading' => 'hidden'],
+            'admin.link-pool.preview' => ['key' => 'link_pool', 'icon' => 'link-2', 'body_heading' => 'hidden'],
+            'admin.link-pool.dashboard' => ['key' => 'link_pool', 'icon' => 'link-2', 'body_heading' => 'hidden'],
+            'admin.link-pool.settings' => ['key' => 'link_pool', 'icon' => 'link-2', 'body_heading' => 'hidden'],
 
             'admin.tasks.index' => ['key' => 'tasks', 'icon' => 'workflow', 'body_heading' => 'hidden'],
             'admin.tasks.workers' => ['key' => 'task_workers', 'icon' => 'cpu', 'body_heading' => 'hidden'],
@@ -139,9 +167,25 @@ final class AdminUiRegistry
             'admin.tasks.create' => ['key' => 'task_create', 'icon' => 'workflow', 'body_heading' => 'hidden'],
             'admin.tasks.edit' => ['key' => 'task_edit', 'icon' => 'square-pen', 'body_heading' => 'hidden'],
 
+            'admin.topics.index' => ['key' => 'topics', 'icon' => 'layers', 'body_heading' => 'hidden'],
+            'admin.topics.create' => ['key' => 'topic_create', 'icon' => 'layers', 'body_heading' => 'hidden'],
+            'admin.topics.articles' => ['key' => 'topic_articles', 'icon' => 'list-checks', 'body_heading' => 'hidden'],
+            'admin.topics.settings' => ['key' => 'topic_settings', 'icon' => 'settings-2', 'body_heading' => 'hidden'],
+            'admin.topics.batches.create' => ['key' => 'topic_batch_create', 'icon' => 'layers', 'body_heading' => 'hidden'],
+            'admin.topics.batches.show' => ['key' => 'topic_batch_detail', 'icon' => 'list-checks', 'body_heading' => 'content'],
+            'admin.topics.runs.show' => ['key' => 'topic_run_detail', 'icon' => 'workflow', 'body_heading' => 'content'],
+            'admin.topics.paths.edit' => ['key' => 'topic_path', 'icon' => 'link-2', 'body_heading' => 'hidden'],
+            'admin.topics.edit' => ['key' => 'topic_edit', 'icon' => 'file-pen-line', 'body_heading' => 'hidden'],
+            'admin.topics.preview' => ['key' => 'topic_preview', 'icon' => 'eye', 'body_heading' => 'content'],
+            'admin.topics.history' => ['key' => 'topic_history', 'icon' => 'history', 'body_heading' => 'content'],
+            'admin.topics.revisions.preview' => ['key' => 'topic_revision_preview', 'icon' => 'eye', 'body_heading' => 'content'],
+
             'admin.articles.index' => ['key' => 'articles', 'icon' => 'file-text', 'body_heading' => 'hidden'],
             'admin.articles.create' => ['key' => 'article_create', 'icon' => 'file-plus-2', 'body_heading' => 'hidden'],
             'admin.articles.edit' => ['key' => 'article_edit', 'icon' => 'file-pen-line', 'body_heading' => 'hidden'],
+            'admin.subsite-contents.index' => ['key' => 'subsite_contents', 'icon' => 'map-pinned', 'body_heading' => 'hidden'],
+            'admin.subsite-contents.articles.edit' => ['key' => 'subsite_content_edit', 'icon' => 'file-pen-line', 'body_heading' => 'hidden'],
+            'admin.subsite-contents.intros.edit' => ['key' => 'subsite_intro_edit', 'icon' => 'file-pen-line', 'body_heading' => 'hidden'],
             'admin.manual-publications.browser-connect.show' => ['key' => 'browser_connect', 'icon' => 'monitor-smartphone', 'body_heading' => 'hidden'],
             'admin.manual-publications.index' => ['key' => 'manual_publications', 'icon' => 'send', 'body_heading' => 'hidden'],
             'admin.manual-publications.create' => ['key' => 'manual_publication_create', 'icon' => 'send', 'body_heading' => 'hidden'],
@@ -151,6 +195,9 @@ final class AdminUiRegistry
 
             'admin.distribution.index' => ['key' => 'distribution', 'icon' => 'radio-tower', 'body_heading' => 'hidden'],
             'admin.distribution.create' => ['key' => 'distribution_create', 'icon' => 'radio-tower', 'body_heading' => 'hidden'],
+            'admin.distribution.city-subsites.index' => ['key' => 'city_subsites', 'icon' => 'map-pinned', 'body_heading' => 'hidden'],
+            'admin.distribution.city-subsites.settings' => ['key' => 'city_subsite_settings', 'icon' => 'settings-2', 'body_heading' => 'hidden'],
+            'admin.distribution.city-subsites.show' => ['key' => 'city_subsite_detail', 'icon' => 'map-pin', 'body_heading' => 'content'],
             'admin.distribution.hosted-sites.index' => ['key' => 'hosted_sites', 'icon' => 'globe-2', 'body_heading' => 'hidden'],
             'admin.distribution.hosted-sites.create' => ['key' => 'hosted_site_create', 'icon' => 'globe-2', 'body_heading' => 'hidden'],
             'admin.distribution.hosted-sites.show' => ['key' => 'hosted_site_detail', 'icon' => 'globe', 'body_heading' => 'content'],
@@ -218,6 +265,7 @@ final class AdminUiRegistry
             'admin.account.show' => ['key' => 'account', 'icon' => 'user-round-cog', 'body_heading' => 'hidden'],
             'admin.account.browser-clients.index' => ['key' => 'browser_clients', 'icon' => 'monitor-smartphone', 'body_heading' => 'hidden'],
             'admin.system-updates.index' => ['key' => 'system_updates', 'icon' => 'refresh-cw', 'body_heading' => 'hidden'],
+            'admin.system-updates.updater.console' => ['key' => 'updater_operations', 'icon' => 'list-checks', 'body_heading' => 'hidden'],
             'admin.system-updates.runs.show' => ['key' => 'system_update_detail', 'icon' => 'history', 'body_heading' => 'hidden'],
             'admin.system-updates.backups.show' => ['key' => 'system_backup_detail', 'icon' => 'archive', 'body_heading' => 'hidden'],
             'admin.lead-forms.index' => ['key' => 'lead_forms', 'icon' => 'clipboard-list', 'body_heading' => 'hidden'],
@@ -226,10 +274,13 @@ final class AdminUiRegistry
             'admin.leads.index' => ['key' => 'leads', 'icon' => 'inbox', 'body_heading' => 'hidden'],
             'admin.leads.show' => ['key' => 'lead_detail', 'icon' => 'user', 'body_heading' => 'hidden'],
             'admin.site-settings.index' => ['key' => 'site_settings', 'icon' => 'settings', 'body_heading' => 'hidden'],
+            'admin.site-settings.friend-links.edit' => ['key' => 'site_settings', 'icon' => 'link-2', 'body_heading' => 'hidden'],
+            'admin.url-changes.show' => ['key' => 'site_settings', 'icon' => 'settings', 'body_heading' => 'content'],
             'admin.site-settings.homepage-modules.edit' => ['key' => 'homepage_modules', 'icon' => 'panels-top-left', 'body_heading' => 'hidden'],
             'admin.site-settings.theme-packages.imports.create' => ['key' => 'theme_package_upload', 'icon' => 'upload', 'body_heading' => 'content'],
             'admin.site-settings.theme-packages.imports.show' => ['key' => 'theme_package_inspection', 'icon' => 'scan-line', 'body_heading' => 'content'],
             'admin.site-settings.theme-packages.imports.file' => ['key' => 'theme_package_inspection', 'icon' => 'file-search', 'body_heading' => 'content'],
+            'admin.site-settings.themes.preview' => ['key' => 'theme_package_preview', 'icon' => 'eye', 'body_heading' => 'content'],
             'admin.site-settings.theme-packages.preview' => ['key' => 'theme_package_preview', 'icon' => 'eye', 'body_heading' => 'content'],
             'admin.site-settings.theme-replications.create' => ['key' => 'theme_replication_create', 'icon' => 'copy-plus', 'body_heading' => 'hidden'],
             'admin.site-settings.theme-replications.show' => ['key' => 'theme_replication_detail', 'icon' => 'copy-check', 'body_heading' => 'content'],
@@ -262,7 +313,7 @@ final class AdminUiRegistry
     public function navigation(Admin $admin): array
     {
         $modules = collect($this->modules())
-            ->filter(fn (array $module): bool => ! $module['protected'] || $admin->canManageProtectedWorkflows());
+            ->filter(fn (array $module): bool => $this->authorization->canAccessModule($admin, $module['key']));
 
         return collect($this->groups())
             ->map(function (?string $labelKey, string $group) use ($modules): array {
@@ -287,6 +338,9 @@ final class AdminUiRegistry
     public function currentPage(Admin $admin, ?string $routeName, string $legacyActive = ''): array
     {
         $activeKey = $this->activeKey($routeName, $legacyActive);
+        if ($activeKey === 'link_pool' && $admin->canManageProtectedWorkflows()) {
+            $activeKey = 'distribution';
+        }
 
         foreach ($this->navigation($admin) as $group) {
             foreach ($group['items'] as $item) {
@@ -307,7 +361,7 @@ final class AdminUiRegistry
         $routeName = (string) $routeName;
 
         return collect($this->settingsSections())
-            ->filter(fn (array $item): bool => ! $item['protected'] || $admin->canManageProtectedWorkflows())
+            ->filter(fn (array $item): bool => $this->authorization->canAccessSettingsSection($admin, $item['key']))
             ->map(static fn (array $item): array => [
                 'key' => $item['key'],
                 'label' => __($item['label_key']),
@@ -324,7 +378,7 @@ final class AdminUiRegistry
         $routeName = (string) $routeName;
 
         return collect($this->aiConfiguratorSections())
-            ->filter(fn (array $item): bool => ! $item['protected'] || $admin->canManageProtectedWorkflows())
+            ->filter(fn (array $item): bool => $this->authorization->canAccessAiConfiguratorSection($admin, $item['key']))
             ->map(static fn (array $item): array => [
                 'key' => $item['key'],
                 'label' => __($item['label_key']),
@@ -356,19 +410,30 @@ final class AdminUiRegistry
     {
         $classifications = [
             'redirect' => ['admin.entry', 'admin.locale.switch', 'admin.security-settings.index'],
-            'special' => ['admin.site-settings.theme-packages.preview.frame', 'admin.login', 'admin.site-settings.theme-replications.preview'],
+            'special' => ['admin.site-settings.themes.preview.frame', 'admin.site-settings.theme-packages.preview.frame', 'admin.login', 'admin.site-settings.theme-replications.preview'],
             'download' => [
+                'admin.link-pool.dashboard.csv',
+                'admin.url-changes.download',
                 'admin.leads.export', 'admin.manual-publications.export',
                 'admin.articles.batch.export-markdown.download',
+                'admin.distribution.hosted-sites.article-permalink.migration-map',
                 'admin.site-settings.theme-replications.package', 'admin.site-settings.theme-packages.exports.download',
+                'admin.site-settings.article-permalink.migration-map',
                 'admin.system-updates.updater.download',
             ],
-            'binary' => ['admin.ai-workspace.media.show'],
+            'binary' => ['admin.ai-workspace.media.show', 'admin.ai-workspace.attachments.download'],
             'endpoint' => [
+                'admin.topics.runs.status', 'admin.topics.batches.status',
+                'admin.link-pool.theme-adaptations.*',
+                'admin.link-pool.targets.check',
+                'admin.url-changes.status', 'admin.url-changes.articles',
                 'admin.recent.index',
                 'admin.articles.ai-quality.status', 'admin.articles.ai-quality.optimization.candidate',
                 'admin.articles.editor.titles',
+                'admin.ai-prompts.test-options', 'admin.ai-prompts.test', 'admin.ai-prompts.tests.*',
                 'admin.distribution.sync-settings*.preview',
+                'admin.city-regions.index',
+                'admin.distribution.city-subsites.wildcard.check',
                 'admin.enterprise-knowledge.status', 'admin.site-settings.theme-replications.status',
                 'admin.system-updates.runs.status', 'admin.tasks.health', 'admin.url-import.status',
                 'admin.title-libraries.ai-generate.status',
@@ -478,7 +543,7 @@ final class AdminUiRegistry
 
         $module = collect($this->modules())->firstWhere('route', $routeName);
 
-        return $module !== null && (! $module['protected'] || $admin->canManageProtectedWorkflows());
+        return $module !== null && $this->authorization->canAccessModule($admin, $module['key']);
     }
 
     private function recentSessionKey(Admin $admin): string

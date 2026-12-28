@@ -9,9 +9,24 @@ use App\Models\DistributionChannel;
 use App\Models\HostedSiteArticleAssignment;
 use App\Models\HostedSiteProfile;
 use App\Models\LeadForm;
+use App\Models\SiteSetting;
 use App\Models\Task;
+use App\Models\ThemeRelease;
+use App\Services\Api\ThemeRevisionStorage;
+use App\Support\Site\ArticlePermalinkPolicy;
+use App\Support\Site\CurrentSite;
+use App\Support\Site\SiteThemePreviewContext;
+use App\View\Composers\SiteLayoutComposer;
+use Illuminate\Cache\ArrayStore;
+use Illuminate\Cache\Repository;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Exceptions;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Facades\View;
+use Illuminate\Support\Str;
+use RuntimeException;
 use Tests\TestCase;
 
 class HostedSitePublicRenderingTest extends TestCase
@@ -68,6 +83,170 @@ class HostedSitePublicRenderingTest extends TestCase
         ]);
         $this->assertNotNull($primaryArticle->id);
         $this->assertNotNull($betaArticle->id);
+    }
+
+    public function test_navigation_cache_isolates_hosts_and_refreshes_only_after_one_minute(): void
+    {
+        $this->freezeSecond();
+        [$alpha, $alphaArticle] = $this->siteFixture('alpha', 'Alpha Site', 'Alpha article');
+        [$beta, $betaArticle] = $this->siteFixture('beta', 'Beta Site', 'Beta article');
+        $mainArticle = $this->articleFixture('Main article', 'main-article', 'published', 'local_only');
+        foreach (['alpha' => $alphaArticle, 'beta' => $betaArticle, 'main' => $mainArticle] as $slug => $article) {
+            $article->update(['category_id' => Category::query()->create(['slug' => $slug, 'name' => $slug])->id]);
+        }
+        $site = app(CurrentSite::class);
+        $renderNav = function (): array {
+            $view = View::make('site.layout');
+            app(SiteLayoutComposer::class)->compose($view);
+
+            return $view->getData()['navCategories']->pluck('published_count', 'slug')->all();
+        };
+
+        DB::flushQueryLog();
+        DB::enableQueryLog();
+        try {
+            $site->setPrimary('primary.test');
+            $this->assertSame(['main' => 1], $renderNav());
+            $site->setHosted($alpha);
+            $this->assertSame(['alpha' => 1], $renderNav());
+            $site->setHosted($beta);
+            $this->assertSame(['beta' => 1], $renderNav());
+
+            $betaArticle->delete();
+            $this->assertSame(['beta' => 1], $renderNav());
+            $this->assertSame([], app(SiteThemePreviewContext::class)->run('preview', '/preview', $renderNav));
+            $this->assertSame(['beta' => 1], $renderNav());
+            $this->travel(60)->seconds();
+            $this->assertSame([], $renderNav());
+            $this->assertSame([], $renderNav());
+
+            $navQueries = array_filter(DB::getQueryLog(), fn (array $query): bool => str_contains($query['query'], 'as "published_count"'));
+            $this->assertCount(5, $navQueries);
+        } finally {
+            DB::disableQueryLog();
+        }
+    }
+
+    public function test_navigation_queries_the_current_site_when_its_cache_is_unavailable(): void
+    {
+        Exceptions::fake();
+        [$alpha] = $this->siteFixture('alpha', 'Alpha Site', 'Alpha article');
+        app(CurrentSite::class)->setHosted($alpha);
+        $failure = new RuntimeException('Navigation cache unavailable');
+        Cache::extend('navigation-failure-test', fn () => new Repository(new class($failure) extends ArrayStore
+        {
+            public function __construct(private readonly RuntimeException $failure)
+            {
+                parent::__construct();
+            }
+
+            public function get($key)
+            {
+                if (str_starts_with($key, 'geoflow:site:navigation:')) {
+                    throw $this->failure;
+                }
+
+                return parent::get($key);
+            }
+        }));
+        config(['cache.default' => 'navigation-failure-test', 'cache.stores.navigation-failure-test' => ['driver' => 'navigation-failure-test']]);
+        $view = View::make('site.layout');
+
+        app(SiteLayoutComposer::class)->compose($view);
+
+        $this->assertSame(['ai' => 1], $view->getData()['navCategories']->pluck('published_count', 'slug')->all());
+        Exceptions::assertReported(fn (RuntimeException $exception) => $exception === $failure);
+    }
+
+    public function test_primary_site_excludes_distribution_only_articles_from_every_public_entry(): void
+    {
+        $distributionOnlyArticle = $this->articleFixture(
+            'Channel only article',
+            'channel-only-article',
+            'published',
+        );
+        $localArticle = $this->articleFixture(
+            'Primary local article',
+            'primary-local-article',
+            'published',
+            'local_and_distribution',
+        );
+        $archiveYear = $localArticle->published_at->format('Y');
+        $archiveMonth = $localArticle->published_at->format('m');
+
+        $this->get('http://primary.test/')
+            ->assertOk()
+            ->assertSee($localArticle->title)
+            ->assertDontSee($distributionOnlyArticle->title);
+        $this->get('http://primary.test/category/'.$localArticle->category->slug)
+            ->assertOk()
+            ->assertSee($localArticle->title)
+            ->assertDontSee($distributionOnlyArticle->title);
+        $this->get('http://primary.test/article/'.$localArticle->slug)->assertOk();
+        $this->get('http://primary.test/article/'.$distributionOnlyArticle->slug)->assertNotFound();
+        $this->get("http://primary.test/archive/{$archiveYear}/{$archiveMonth}")
+            ->assertOk()
+            ->assertSee($localArticle->title)
+            ->assertDontSee($distributionOnlyArticle->title);
+        $this->get('http://primary.test/archive')
+            ->assertOk()
+            ->assertViewHas('archives', fn (array $archives): bool => count($archives) === 1
+                && $archives[0]['count'] === 1);
+        $this->get('http://primary.test/sitemap.xml')
+            ->assertOk()
+            ->assertSee($localArticle->slug)
+            ->assertDontSee($distributionOnlyArticle->slug);
+    }
+
+    public function test_category_years_and_results_include_only_articles_assigned_to_the_current_host(): void
+    {
+        [, $alphaArticle] = $this->siteFixture('alpha', 'Alpha Site', 'Alpha article');
+        [, $betaArticle] = $this->siteFixture('beta', 'Beta Site', 'Beta article');
+        $alphaArticle->update(['published_at' => '2024-06-01 12:00:00']);
+        $betaArticle->update(['published_at' => '2025-06-01 12:00:00']);
+
+        $this->get('http://alpha.sites.test/category/ai?year=2025')
+            ->assertOk()
+            ->assertViewHas('yearOptions', [2024])
+            ->assertViewHas('articles', fn ($articles): bool => $articles->total() === 0)
+            ->assertDontSee('Beta article');
+        $this->get('http://beta.sites.test/category/ai?year=2025')
+            ->assertOk()
+            ->assertViewHas('yearOptions', [2025])
+            ->assertViewHas('articles', fn ($articles): bool => $articles->total() === 1
+                && $articles->first()->id === $betaArticle->id);
+    }
+
+    public function test_encoded_revision_asset_names_preserve_host_method_and_serving_restrictions(): void
+    {
+        Storage::fake('local');
+        [$alpha] = $this->siteFixture('alpha', 'Alpha Site', 'Alpha article');
+        $this->siteFixture('beta', 'Beta Site', 'Beta article');
+        $theme = 'geoflow-template-01-ink-editorial';
+        $revision = app(ThemeRevisionStorage::class)->create((string) Str::uuid(), $theme, [
+            'public/themes/'.$theme.'/hero image+brand.css' => '.hero { color: red; }',
+        ], []);
+        ThemeRelease::query()->create([
+            'id' => (string) Str::uuid(), 'site_key' => 'hosted:'.$alpha->id,
+            'workspace_id' => (string) Str::uuid(), 'revision_id' => $revision->id,
+            'admin_id' => 1, 'binding_version' => 1, 'changes' => [],
+            'plan_sha256' => str_repeat('a', 64),
+        ]);
+        $path = '/theme-assets/'.$revision->id.'/hero%20image%2Bbrand.css';
+
+        $this->get('http://alpha.sites.test'.$path)
+            ->assertOk()->assertHeader('Content-Type', 'text/css; charset=utf-8')
+            ->assertHeader('X-Content-Type-Options', 'nosniff');
+        $this->head('http://alpha.sites.test'.$path)->assertOk();
+        $this->get('http://beta.sites.test'.$path)->assertNotFound();
+        $this->post('http://alpha.sites.test'.$path)->assertNotFound();
+        $this->get('http://alpha.sites.test/theme-assets/'.$revision->id.'/missing.css')->assertNotFound();
+        $this->get('http://alpha.sites.test/theme-assets/'.$revision->id.'/%2e%2e/manifest.json')->assertNotFound();
+
+        $alpha->update(['serving_status' => HostedSiteProfile::SERVING_MAINTENANCE]);
+        $this->get('http://alpha.sites.test'.$path)->assertServiceUnavailable();
+        $alpha->update(['serving_status' => HostedSiteProfile::SERVING_ARCHIVED]);
+        $this->get('http://alpha.sites.test'.$path)->assertGone();
     }
 
     public function test_hosted_about_forms_and_submission_ownership_use_the_site_allowlist(): void
@@ -127,6 +306,14 @@ class HostedSitePublicRenderingTest extends TestCase
         $this->get('http://alpha.sites.test/robots.txt')
             ->assertOk()
             ->assertSee('Disallow: /');
+        $this->get('http://alpha.sites.test/llms.txt')
+            ->assertOk()
+            ->assertSee('No articles are currently available for indexing.')
+            ->assertDontSee($article->slug);
+        $this->get('http://alpha.sites.test/sitemap.txt')
+            ->assertOk()
+            ->assertSee('https://alpha.sites.test/', false)
+            ->assertDontSee($article->slug);
         $this->get('http://alpha.sites.test/sitemap.xml')
             ->assertOk()
             ->assertDontSee($article->slug);
@@ -139,7 +326,19 @@ class HostedSitePublicRenderingTest extends TestCase
         $this->get('http://alpha.sites.test/robots.txt')
             ->assertOk()
             ->assertSee('Sitemap: https://alpha.sites.test/sitemap.xml')
-            ->assertDontSee('Disallow: /');
+            ->assertSee('Sitemap: https://alpha.sites.test/sitemap.txt')
+            ->assertDontSee("User-agent: *\nDisallow: /\n", false);
+        $this->get('http://alpha.sites.test/llms.txt')
+            ->assertOk()
+            ->assertSee('# Alpha Site')
+            ->assertSee('[Alpha article](https://alpha.sites.test/article/'.$article->slug.')', false)
+            ->assertDontSee($betaArticle->slug);
+        $this->get('http://alpha.sites.test/sitemap.txt')
+            ->assertOk()
+            ->assertSee('https://alpha.sites.test/', false)
+            ->assertSee('https://alpha.sites.test/article/'.$article->slug, false)
+            ->assertSee('https://alpha.sites.test/article/'.$secondArticle->slug, false)
+            ->assertDontSee($betaArticle->slug);
         $this->get('http://alpha.sites.test/sitemap.xml')
             ->assertOk()
             ->assertSee('<sitemapindex', false)
@@ -148,7 +347,7 @@ class HostedSitePublicRenderingTest extends TestCase
             ->assertDontSee($article->slug);
         $firstShard = $this->get('http://alpha.sites.test/sitemaps/pages-1.xml')->assertOk();
         $secondShard = $this->get('http://alpha.sites.test/sitemaps/pages-2.xml')->assertOk();
-        $combinedShards = $firstShard->getContent().$secondShard->getContent();
+        $combinedShards = $firstShard->streamedContent().$secondShard->streamedContent();
         $this->assertStringContainsString('https://alpha.sites.test/article/'.$article->slug, $combinedShards);
         $this->assertStringContainsString('https://alpha.sites.test/article/'.$secondArticle->slug, $combinedShards);
         $this->assertStringNotContainsString($betaArticle->slug, $combinedShards);
@@ -179,6 +378,25 @@ class HostedSitePublicRenderingTest extends TestCase
             ->assertSee('Automatically approved article');
         $this->get('http://alpha.sites.test/article/'.$article->slug)
             ->assertOk();
+    }
+
+    public function test_hosted_archive_uses_the_site_article_scope_and_permalink_policy(): void
+    {
+        $policy = ArticlePermalinkPolicy::defaults()->activate('/news/{year}/{slug}.html')->toArray();
+        [, $hostedArticle] = $this->siteFixture('alpha', 'Alpha Site', 'Alpha archive article', [
+            ArticlePermalinkPolicy::SETTING_KEY => $policy,
+        ]);
+        $primaryArticle = $this->articleFixture('Primary archive article', 'primary-archive-article', 'published');
+        $year = $hostedArticle->published_at->format('Y');
+        $month = $hostedArticle->published_at->format('m');
+
+        $this->get('http://alpha.sites.test/archive/'.$year.'/'.$month)
+            ->assertOk()
+            ->assertSee('Alpha archive article')
+            ->assertSee('/news/'.$hostedArticle->created_at->format('Y').'/'.$hostedArticle->slug.'.html', false)
+            ->assertDontSee('Primary archive article');
+
+        $this->assertNotNull($primaryArticle->id);
     }
 
     public function test_hosted_storage_assets_are_served_only_after_host_resolution(): void
@@ -219,6 +437,30 @@ class HostedSitePublicRenderingTest extends TestCase
             ->assertSee('Alpha Site');
     }
 
+    public function test_primary_friend_links_never_leak_into_hosted_sites_or_trigger_hosted_reads(): void
+    {
+        $this->siteFixture('alpha', 'Alpha Site', 'Alpha article');
+        $this->siteFixture('beta', 'Beta Site', 'Beta article');
+        SiteSetting::query()->create(['setting_key' => 'friend_links', 'setting_value' => json_encode([
+            'enabled' => true, 'links' => [['name' => 'Primary friend', 'url' => 'https://example.com/primary-friend',
+                'sort_order' => 0, 'enabled' => true, 'target' => '_blank', 'relationship' => 'regular']],
+        ])]);
+        $reads = 0;
+        DB::listen(function ($query) use (&$reads): void {
+            if (str_starts_with($query->sql, 'select') && in_array('friend_links', $query->bindings, true)) {
+                $reads++;
+            }
+        });
+        foreach (['alpha', 'beta'] as $host) {
+            $this->get('http://primary.test/')->assertOk()->assertSee('Primary friend');
+            $before = $reads;
+            $this->get('http://'.$host.'.sites.test/')->assertOk()->assertDontSee('Primary friend')->assertDontSee('assets/css/friend-links.css');
+            $this->assertSame($before, $reads);
+        }
+        $this->get('http://primary.test/')->assertOk()->assertSee('Primary friend');
+        $this->assertSame(3, $reads);
+    }
+
     /** @param array<string,mixed> $extraSettings @return array{HostedSiteProfile,Article} */
     private function siteFixture(string $label, string $siteName, string $articleTitle, array $extraSettings = []): array
     {
@@ -252,12 +494,16 @@ class HostedSitePublicRenderingTest extends TestCase
         return [$profile, $article];
     }
 
-    private function articleFixture(string $title, string $slug, string $status): Article
-    {
+    private function articleFixture(
+        string $title,
+        string $slug,
+        string $status,
+        string $publishScope = 'distribution_only',
+    ): Article {
         $task = Task::query()->create([
             'name' => $title.' task',
             'status' => 'active',
-            'publish_scope' => 'distribution_only',
+            'publish_scope' => $publishScope,
         ]);
         $category = Category::query()->firstOrCreate(
             ['slug' => 'ai'],

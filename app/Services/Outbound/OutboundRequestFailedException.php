@@ -2,6 +2,7 @@
 
 namespace App\Services\Outbound;
 
+use Illuminate\Http\Client\RequestException;
 use RuntimeException;
 use Throwable;
 
@@ -19,6 +20,13 @@ final class OutboundRequestFailedException extends RuntimeException
 
     public readonly ?string $providerCode;
 
+    public readonly ?int $retryAfterSeconds;
+
+    public readonly ?int $curlErrno;
+
+    /** @var array<string,int|float> */
+    public readonly array $transferStats;
+
     public function __construct(
         ?Throwable $previous = null,
         ?int $httpStatus = null,
@@ -26,6 +34,8 @@ final class OutboundRequestFailedException extends RuntimeException
     ) {
         [$derivedStatus, $derivedProviderCode, $providerCategory] = $this->providerFailureContext($previous);
         $this->httpStatus = $httpStatus ?? $derivedStatus;
+        $this->retryAfterSeconds = self::retryAfterSeconds($previous);
+        [$this->curlErrno, $this->transferStats] = $this->transportStats($previous);
         $this->providerCode = $this->safeProviderCode($providerCode ?? $derivedProviderCode);
         $this->reasonCode = 'outbound_request_failed';
         $this->causeType = $previous?->getPrevious() instanceof OutboundRequestCauseException
@@ -40,6 +50,33 @@ final class OutboundRequestFailedException extends RuntimeException
             : ($previous ? new OutboundRequestCauseException($previous::class) : null);
 
         parent::__construct('Outbound request failed.', 0, $redactedPrevious);
+    }
+
+    /** @return array{?int,array<string,int|float>} */
+    private function transportStats(?Throwable $exception): array
+    {
+        for ($depth = 0; $depth < 8 && $exception; $depth++, $exception = $exception->getPrevious()) {
+            if ($exception instanceof self) {
+                return [$exception->curlErrno, $exception->transferStats];
+            }
+            $context = method_exists($exception, 'getHandlerContext') ? $exception->getHandlerContext()
+                : ($exception instanceof RequestException ? $exception->response->handlerStats() : []);
+            if (! is_array($context) || $context === []) {
+                continue;
+            }
+            $errno = $context['errno'] ?? null;
+            $stats = [];
+            foreach (['total_time', 'connect_time', 'starttransfer_time'] as $key) {
+                $value = $context[$key] ?? null;
+                if ((is_int($value) || is_float($value)) && is_finite((float) $value) && $value >= 0 && $value <= 86400) {
+                    $stats[$key] = $value;
+                }
+            }
+
+            return [is_int($errno) && $errno >= 0 && $errno <= 999 ? $errno : null, $stats];
+        }
+
+        return [null, []];
     }
 
     private function classifyTransportFailure(?Throwable $exception, ?int $httpStatus): string
@@ -87,6 +124,28 @@ final class OutboundRequestFailedException extends RuntimeException
         }
 
         return 'unknown';
+    }
+
+    /** Retain only a bounded delay while the original response is redacted. */
+    public static function retryAfterSeconds(?Throwable $exception): ?int
+    {
+        for ($depth = 0; $depth < 8 && $exception; $depth++, $exception = $exception->getPrevious()) {
+            if ($exception instanceof self && $exception->retryAfterSeconds !== null) {
+                return $exception->retryAfterSeconds;
+            }
+            $response = $exception->response ?? (method_exists($exception, 'getResponse') ? $exception->getResponse() : null);
+            $value = is_object($response) && method_exists($response, 'header') ? $response->header('Retry-After')
+                : (is_object($response) && method_exists($response, 'getHeaderLine') ? $response->getHeaderLine('Retry-After') : null);
+            if (! is_string($value) || trim($value) === '') {
+                continue;
+            }
+            $seconds = ctype_digit(trim($value)) ? (int) trim($value) : (($timestamp = strtotime($value)) === false ? null : max(0, $timestamp - time()));
+            if ($seconds !== null) {
+                return min(604800, max(0, $seconds));
+            }
+        }
+
+        return null;
     }
 
     /** @return array{?int,?string,string} */

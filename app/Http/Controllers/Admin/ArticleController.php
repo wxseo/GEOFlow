@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Admin;
 
+use App\Data\Admin\ProjectScope;
 use App\Exceptions\ApiException;
 use App\Exceptions\ArticleAiQualityGateException;
 use App\Exceptions\ArticleRiskGateException;
@@ -15,11 +16,14 @@ use App\Models\Category;
 use App\Models\DistributionChannel;
 use App\Models\KnowledgeBase;
 use App\Models\ManualPublication;
+use App\Models\Project;
 use App\Models\Prompt;
 use App\Models\Task;
 use App\Models\Title;
 use App\Models\TitleLibrary;
 use App\Services\Admin\AdminAiModelAccessResolver;
+use App\Services\Admin\ProjectContextResolver;
+use App\Services\Admin\ProjectScopedQueryService;
 use App\Services\GeoFlow\AiQualityAuditService;
 use App\Services\GeoFlow\AiQualityRetrievalReadinessService;
 use App\Services\GeoFlow\ArticleAiOptimizationCoordinator;
@@ -27,16 +31,24 @@ use App\Services\GeoFlow\ArticleAiQualityConfigurationService;
 use App\Services\GeoFlow\ArticleAiQualityGate;
 use App\Services\GeoFlow\ArticleAiQualityInspectionService;
 use App\Services\GeoFlow\ArticleAiQualityInvalidationService;
+use App\Services\GeoFlow\ArticleAiQualityReleaseLedger;
+use App\Services\GeoFlow\ArticleAiQualityReleaseService;
 use App\Services\GeoFlow\ArticleCitationMarkerCleaner;
 use App\Services\GeoFlow\ArticleGeoFlowService;
 use App\Services\GeoFlow\ArticleMarkdownExportService;
+use App\Services\GeoFlow\ArticlePublicationEligibilityService;
+use App\Services\GeoFlow\ArticlePublicationQualityGate;
 use App\Services\GeoFlow\ArticleRiskScanner;
 use App\Services\GeoFlow\ArticleWorkflowTransitionService;
 use App\Services\GeoFlow\DistributionOrchestrator;
 use App\Services\HostedSites\HostedSiteArticleFingerprintService;
+use App\Services\Site\SiteUrlGenerator;
+use App\Services\Site\UrlChangeGuard;
+use App\Services\Site\UrlChangeInspector;
 use App\Support\Admin\ArticleAiQualityProgressPresenter;
 use App\Support\AdminWeb;
 use App\Support\GeoFlow\AiQualityRetrievalMode;
+use App\Support\GeoFlow\ArticleContentIdentity;
 use App\Support\GeoFlow\ArticleWorkflow;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Database\QueryException;
@@ -48,6 +60,7 @@ use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
+use Illuminate\Support\Facades\Lang;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\URL;
 use Illuminate\Validation\ValidationException;
@@ -82,6 +95,7 @@ class ArticleController extends Controller
         private readonly AiQualityAuditService $aiQualityAuditService,
         private readonly ArticleGeoFlowService $articleGeoFlowService,
         private readonly AdminAiModelAccessResolver $adminAiModelAccessResolver,
+        private readonly SiteUrlGenerator $siteUrls,
     ) {}
 
     /**
@@ -89,8 +103,22 @@ class ArticleController extends Controller
      */
     public function index(Request $request): View
     {
+        $admin = $request->user('admin');
+        $isClient = $admin instanceof Admin && $admin->isClient();
+        $projectScope = $admin instanceof Admin
+            ? app(ProjectContextResolver::class)->resolveScope($admin, $request)
+            : null;
+
         $filters = $this->buildFilters($request);
-        $articles = $this->queryArticles($filters);
+        if ($isClient) {
+            $filters['trashed'] = false;
+            $filters['status'] = 'published';
+        }
+
+        $articles = $this->queryArticles($filters, $projectScope);
+        $articles->getCollection()->each(function (Article $article): void {
+            $article->setAttribute('workflow_summary', app(ArticlePublicationEligibilityService::class)->evaluate($article));
+        });
         $isTrashView = (bool) ($filters['trashed'] ?? false);
 
         return view('admin.articles.index', [
@@ -99,34 +127,41 @@ class ArticleController extends Controller
                 : __('admin.articles.page_title'),
             'activeMenu' => 'articles',
             'adminSiteName' => AdminWeb::siteName(),
+            'projectScope' => $projectScope,
+            'isClient' => $isClient,
+            'canManageArticles' => $admin instanceof Admin && $admin->hasPermission('articles.manage'),
             'articles' => $articles,
-            'stats' => $isTrashView ? $this->loadTrashStats() : $this->loadStats(),
+            'stats' => $isTrashView ? $this->loadTrashStats($projectScope) : $this->loadStats($projectScope, $isClient),
             'filters' => $filters,
-            'tasks' => $this->loadTaskOptions(),
+            'tasks' => $isClient ? [] : $this->loadTaskOptions($projectScope),
             'authors' => $this->loadAuthorOptions(),
-            'distributionChannels' => $this->loadDistributionChannelOptions(),
+            'distributionChannels' => $this->loadDistributionChannelOptions($projectScope),
             'articlesI18n' => $this->articlesI18n(),
             'isTrashView' => $isTrashView,
             'trashI18n' => $this->trashI18n(),
             'articleBatchRoutes' => $this->articleBatchRoutes($isTrashView),
             'articleExportMaxArticles' => ArticleMarkdownExportService::MAX_ARTICLES,
             'canCreateManualPublication' => $this->canCreateManualPublication($request),
+            'siteUrls' => $this->siteUrls,
         ]);
     }
 
     /**
      * 批量更新发布状态。
      */
-    public function batchUpdateStatus(Request $request): RedirectResponse
+    public function batchUpdateStatus(Request $request): RedirectResponse|JsonResponse
     {
         $riskOverrideReason = $this->validateRiskOverrideReason($request);
         $articleIds = $this->extractArticleIds($request);
         if (empty($articleIds)) {
-            return back()->withErrors(__('admin.articles.message.select_articles'));
+            throw ValidationException::withMessages(['article_ids' => __('admin.articles.message.select_articles')]);
         }
+        $this->assertArticlesInProjectScope($request, $articleIds);
 
         try {
             return $this->handleBatchUpdateStatus($request, $articleIds, $riskOverrideReason);
+        } catch (ValidationException $exception) {
+            throw $exception;
         } catch (Throwable $e) {
             return back()->withErrors($e->getMessage());
         }
@@ -135,16 +170,19 @@ class ArticleController extends Controller
     /**
      * 批量更新审核状态。
      */
-    public function batchUpdateReview(Request $request): RedirectResponse
+    public function batchUpdateReview(Request $request): RedirectResponse|JsonResponse
     {
         $riskOverrideReason = $this->validateRiskOverrideReason($request);
         $articleIds = $this->extractArticleIds($request);
         if (empty($articleIds)) {
-            return back()->withErrors(__('admin.articles.message.select_articles'));
+            throw ValidationException::withMessages(['article_ids' => __('admin.articles.message.select_articles')]);
         }
+        $this->assertArticlesInProjectScope($request, $articleIds);
 
         try {
             return $this->handleBatchUpdateReview($request, $articleIds, $riskOverrideReason);
+        } catch (ValidationException $exception) {
+            throw $exception;
         } catch (Throwable $e) {
             return back()->withErrors($e->getMessage());
         }
@@ -159,6 +197,7 @@ class ArticleController extends Controller
         if (empty($articleIds)) {
             return back()->withErrors(__('admin.articles.message.select_articles'));
         }
+        $this->assertArticlesInProjectScope($request, $articleIds);
 
         try {
             return $this->handleBatchDelete($articleIds, $this->authenticatedAdminId($request));
@@ -171,6 +210,7 @@ class ArticleController extends Controller
     {
         $adminId = $this->authenticatedAdminId($request);
         $articleIds = $request->articleIds();
+        $this->assertArticlesInProjectScope($request, $articleIds);
         $adminLock = Cache::lock(
             'geoflow:article-markdown-export:admin:'.$adminId,
             ArticleMarkdownExportService::BUILD_LOCK_SECONDS,
@@ -294,6 +334,7 @@ class ArticleController extends Controller
         if (empty($articleIds)) {
             return back()->withErrors(__('admin.articles.message.select_articles'));
         }
+        $this->assertArticlesInProjectScope($request, $articleIds, trashed: true);
 
         try {
             $adminId = $this->authenticatedAdminId($request);
@@ -345,6 +386,7 @@ class ArticleController extends Controller
         if (empty($articleIds)) {
             return back()->withErrors(__('admin.articles.message.select_articles'));
         }
+        $this->assertArticlesInProjectScope($request, $articleIds, trashed: true);
 
         try {
             $count = DB::transaction(function () use ($articleIds): int {
@@ -371,12 +413,21 @@ class ArticleController extends Controller
     /**
      * 清空文章垃圾箱（全部永久删除）。
      */
-    public function emptyTrash(): RedirectResponse
+    public function emptyTrash(Request $request): RedirectResponse
     {
         try {
-            $total = DB::transaction(
-                static fn (): int => (int) Article::onlyTrashed()->forceDelete(),
-            );
+            $admin = $request->user('admin');
+            $scope = $admin instanceof Admin && $admin->usesAssignedProjectScope()
+                ? app(ProjectContextResolver::class)->fullAuthorizedScope($admin)
+                : null;
+            $total = DB::transaction(static function () use ($scope): int {
+                $query = Article::onlyTrashed();
+                if ($scope instanceof ProjectScope) {
+                    app(ProjectScopedQueryService::class)->applyArticlesScope($query, $scope);
+                }
+
+                return (int) $query->forceDelete();
+            });
 
             if ($total === 0) {
                 return back()->with('message', __('admin.articles.trash.message.empty_already'));
@@ -395,6 +446,7 @@ class ArticleController extends Controller
      */
     public function restore(Request $request, int $articleId): RedirectResponse
     {
+        $this->assertArticlesInProjectScope($request, [$articleId], trashed: true);
         $adminId = $this->authenticatedAdminId($request);
         DB::transaction(function () use ($articleId, $adminId): void {
             $article = Article::onlyTrashed()
@@ -424,8 +476,9 @@ class ArticleController extends Controller
     /**
      * 永久删除单篇已删除文章。
      */
-    public function forceDelete(int $articleId): RedirectResponse
+    public function forceDelete(Request $request, int $articleId): RedirectResponse
     {
+        $this->assertArticlesInProjectScope($request, [$articleId], trashed: true);
         try {
             DB::transaction(function () use ($articleId): void {
                 $article = Article::onlyTrashed()
@@ -471,15 +524,12 @@ class ArticleController extends Controller
     public function store(Request $request): RedirectResponse
     {
         $payload = $this->validateArticleForm($request, false);
-        $workflowState = ArticleWorkflow::normalizeState(
-            $payload['status'],
-            $payload['review_status']
-        );
+        $targetProjectId = $this->resolveProjectIdForCreation($request);
         $article = null;
 
         try {
             $adminId = $this->authenticatedAdminId($request);
-            $gateRejection = DB::transaction(function () use (&$article, $payload, $workflowState, $adminId): ArticleRiskGateException|ArticleAiQualityGateException|null {
+            $gateRejection = DB::transaction(function () use (&$article, $payload, $adminId, $targetProjectId): ArticleRiskGateException|ArticleAiQualityGateException|null {
                 $sourceTitle = null;
                 if ((int) ($payload['source_title_id'] ?? 0) > 0) {
                     $candidate = Title::query()
@@ -492,6 +542,7 @@ class ArticleController extends Controller
                 }
 
                 $article = Article::query()->create([
+                    'project_id' => $targetProjectId,
                     'title' => $payload['title'],
                     'slug' => ArticleWorkflow::generateUniqueSlug($payload['title']),
                     'content' => $payload['content'],
@@ -509,6 +560,7 @@ class ArticleController extends Controller
                     'is_featured' => (bool) ($payload['is_featured'] ?? false),
                 ]);
 
+                app(UrlChangeInspector::class)->assertArticleCompatible($article);
                 if ($sourceTitle) {
                     Title::query()->whereKey((int) $sourceTitle->id)->update([
                         'used_count' => DB::raw('COALESCE(used_count,0)+1'),
@@ -517,18 +569,10 @@ class ArticleController extends Controller
                 }
 
                 $this->articleRiskScanner->record($article, 'admin_save', $adminId);
-                if ($this->requiresRiskGate($payload)) {
-                    try {
-                        $article = $this->transitionGatedArticle($article, $workflowState, $payload, 'admin_save', $adminId);
-                    } catch (ArticleRiskGateException|ArticleAiQualityGateException $exception) {
-                        return $exception;
-                    }
-                } else {
-                    $article->update([
-                        'status' => $workflowState['status'],
-                        'review_status' => $workflowState['review_status'],
-                        'published_at' => $workflowState['published_at'],
-                    ]);
+                try {
+                    $article = $this->applyHumanFormActions($article, $payload, $adminId);
+                } catch (ArticleRiskGateException|ArticleAiQualityGateException $exception) {
+                    return $exception;
                 }
 
                 return null;
@@ -536,9 +580,6 @@ class ArticleController extends Controller
 
             if ($gateRejection instanceof ArticleRiskGateException || $gateRejection instanceof ArticleAiQualityGateException) {
                 throw $gateRejection;
-            }
-            if ($article->status === 'published') {
-                $this->distributionOrchestrator->enqueueForArticle($article);
             }
         } catch (ArticleRiskGateException|ArticleAiQualityGateException $e) {
             return redirect()
@@ -559,9 +600,10 @@ class ArticleController extends Controller
      */
     public function edit(Request $request, int $articleId): View|RedirectResponse
     {
+        $this->assertArticlesInProjectScope($request, [$articleId]);
         $article = Article::query()
             ->with([
-                'task:id,name,ai_quality_enabled,ai_model_id,knowledge_base_id,ai_quality_retrieval_mode',
+                'task',
                 'task.knowledgeBases:id,name',
                 'task.distributionChannels:id,channel_type',
                 'aiQualityKnowledgeBases:id,name',
@@ -577,11 +619,13 @@ class ArticleController extends Controller
         $qualityRetrieval = $this->articleAiQualityRetrievalViewData($request, $article);
 
         return view('admin.articles.form', [
+            'publicationFlow' => $this->publicationFlowViewData($request, $article),
             'pageTitle' => __('admin.article_edit.page_title'),
             'activeMenu' => 'articles',
             'adminSiteName' => AdminWeb::siteName(),
             'isEdit' => true,
             'articleId' => $articleId,
+            'urlProtectedCategoryIds' => app(UrlChangeGuard::class)->protectedCategoryIds($article),
             'articleForm' => [
                 'title' => (string) $article->title,
                 'excerpt' => (string) ($article->excerpt ?? ''),
@@ -590,11 +634,14 @@ class ArticleController extends Controller
                 'meta_description' => (string) ($article->meta_description ?? ''),
                 'status' => (string) $article->status,
                 'review_status' => (string) $article->review_status,
+                'workflow_version' => (int) $article->workflow_version,
+                'publication_intent' => (string) $article->publication_intent,
                 'category_id' => (string) $article->category_id,
                 'author_id' => (string) $article->author_id,
                 'slug' => (string) $article->slug,
                 'published_at' => $article->published_at?->format('Y-m-d H:i:s'),
                 'task_name' => (string) ($article->task->name ?? ''),
+                'task_allows_schedule' => $article->task instanceof Task && ! $article->task->isDraftOnly(),
                 'ai_quality_enabled' => (bool) $article->ai_quality_required_at_creation
                     || (bool) ($article->task->ai_quality_enabled ?? false),
                 'ai_quality_retrieval_mode_override' => (string) ($article->ai_quality_retrieval_mode_override ?? ''),
@@ -630,37 +677,28 @@ class ArticleController extends Controller
      */
     public function recheckRisk(Request $request, int $articleId): RedirectResponse
     {
+        $this->assertArticlesInProjectScope($request, [$articleId]);
         $adminId = $this->authenticatedAdminId($request);
-        $downgraded = DB::transaction(function () use ($articleId, $adminId): bool {
+        $hasRiskAlert = DB::transaction(function () use ($articleId, $adminId): bool {
+            $taskId = Article::query()->whereKey($articleId)->value('task_id');
+            if ($taskId) {
+                Task::withTrashed()->whereKey($taskId)->lockForUpdate()->first();
+            }
             $article = Article::query()->whereKey($articleId)->lockForUpdate()->firstOrFail();
             $scan = $article->latestRiskScan()->first();
-
             if ($scan === null || ! $this->articleRiskScanner->isFresh($article, $scan)) {
                 $scan = $this->articleRiskScanner->record($article, 'admin_recheck', $adminId);
             }
 
-            $requiresDowngrade = $scan->status !== 'clean'
-                && ! ($scan->status === 'warning' && $scan->is_overridden)
-                && $this->workflowStateRequiresRiskGate([
-                    'status' => (string) $article->status,
-                    'review_status' => (string) $article->review_status,
-                    'published_at' => $article->published_at,
-                ]);
-
-            if ($requiresDowngrade) {
-                $fallback = ArticleWorkflow::normalizeState('draft', 'pending');
-                $article->update($fallback);
-            }
-
-            return $requiresDowngrade;
+            return $scan->status !== 'clean' && ! ($scan->status === 'warning' && $scan->is_overridden);
         });
 
         $response = redirect()
             ->route('admin.articles.edit', ['articleId' => $articleId])
             ->with('message', __('admin.articles.quality_scorecard.risk_recheck_success'));
 
-        return $downgraded
-            ? $response->withErrors(__('admin.articles.quality_scorecard.risk_recheck_downgraded'))
+        return $hasRiskAlert
+            ? $response->withErrors(__('article_workflow.risk_recheck_alert'))
             : $response;
     }
 
@@ -669,6 +707,7 @@ class ArticleController extends Controller
      */
     public function recheckAiQuality(Request $request, int $articleId): RedirectResponse
     {
+        $this->assertArticlesInProjectScope($request, [$articleId]);
         $article = Article::query()->with('task')->whereKey($articleId)->firstOrFail();
 
         try {
@@ -694,8 +733,9 @@ class ArticleController extends Controller
     /**
      * 返回当前文章最新 AI 质检的真实执行进度。
      */
-    public function aiQualityStatus(int $articleId): JsonResponse
+    public function aiQualityStatus(Request $request, int $articleId): JsonResponse
     {
+        $this->assertArticlesInProjectScope($request, [$articleId]);
         $article = Article::query()
             ->with('latestAiQualityCheck')
             ->whereKey($articleId)
@@ -709,8 +749,9 @@ class ArticleController extends Controller
             ->header('Cache-Control', 'no-cache, private, no-store, max-age=0, must-revalidate');
     }
 
-    public function retryAiQualityWorkflow(int $articleId): RedirectResponse
+    public function retryAiQualityWorkflow(Request $request, int $articleId): RedirectResponse
     {
+        $this->assertArticlesInProjectScope($request, [$articleId]);
         $article = Article::query()->with('latestAiQualityCheck')->whereKey($articleId)->firstOrFail();
         $check = $article->latestAiQualityCheck;
         if (! $check || ! $this->articleAiQualityInspectionService->retryCompletedWorkflow($check)) {
@@ -738,19 +779,36 @@ class ArticleController extends Controller
      */
     public function overrideAiQuality(Request $request, int $articleId): RedirectResponse
     {
+        $this->assertArticlesInProjectScope($request, [$articleId]);
         $validated = $request->validate([
             'ai_quality_override_reason' => ['required', 'string', 'min:4', 'max:1000'],
+            'ai_quality_release_elevated' => ['nullable', 'boolean'],
+            'ai_quality_release_acknowledge' => ['accepted_if:ai_quality_release_elevated,1'],
+            'publish_after_release' => ['nullable', 'boolean'],
+            'workflow_version' => ['nullable', 'integer', 'min:0'],
+            'ai_quality_check_id' => ['nullable', 'integer', 'min:0'],
+        ], [
+            'ai_quality_release_acknowledge.accepted_if' => __('article_quality_flow.errors.acknowledge_required'),
         ]);
         try {
-            $this->articleGeoFlowService->overrideAiQuality(
+            $result = $this->articleGeoFlowService->overrideAiQuality(
                 $articleId,
                 (string) $validated['ai_quality_override_reason'],
                 $this->authenticatedAdminId($request),
+                elevated: $request->boolean('ai_quality_release_elevated'),
+                publish: $request->boolean('publish_after_release'),
+                expectedVersion: isset($validated['workflow_version']) ? (int) $validated['workflow_version'] : null,
+                expectedCheckId: isset($validated['ai_quality_check_id']) ? (int) $validated['ai_quality_check_id'] : null,
             );
+            $message = match (true) {
+                in_array($result['status'] ?? '', ['published', 'private'], true) && data_get($result, 'workflow.publication_intent') === 'none' => __('article_quality_flow.release.published'),
+                data_get($result, 'workflow.publication_intent') === 'immediate' => $this->pendingPublicationMessage(Article::query()->findOrFail($articleId)),
+                default => __('admin.articles.ai_quality.override_success'),
+            };
 
             return redirect()
                 ->route('admin.articles.edit', ['articleId' => $articleId])
-                ->with('message', __('admin.articles.ai_quality.override_success'));
+                ->with('message', $message);
         } catch (ApiException $exception) {
             if ($exception->getErrorCode() === 'forbidden') {
                 $this->aiQualityAuditService->record('article_quality_decision_authorization_denied', [
@@ -772,54 +830,41 @@ class ArticleController extends Controller
      */
     public function update(Request $request, int $articleId): RedirectResponse
     {
+        $this->assertArticlesInProjectScope($request, [$articleId]);
         $runAiQualityAfterSave = $request->boolean('run_ai_quality_after_save');
         $article = Article::query()->whereKey($articleId)->firstOrFail();
         $payload = $this->validateArticleForm($request, true, (bool) $article->is_ai_generated);
+        app(UrlChangeGuard::class)->article($article, $payload, $request->user('admin'));
         $canManageProtectedWorkflows = $request->user('admin')?->canManageProtectedWorkflows() === true;
 
         $workflowState = ArticleWorkflow::normalizeState(
-            $payload['status'],
-            $payload['review_status'],
+            $payload['status'] === 'keep' ? (string) $article->status : $payload['status'],
+            $payload['review_status'] === 'keep' ? (string) $article->review_status : $payload['review_status'],
             $article->published_at?->format('Y-m-d H:i:s')
         );
 
+        $publishRejectedByReview = false;
         try {
             $adminId = $this->authenticatedAdminId($request);
-            $gateRejection = DB::transaction(function () use (&$article, $payload, $workflowState, $adminId, $runAiQualityAfterSave, $canManageProtectedWorkflows): ArticleRiskGateException|ArticleAiQualityGateException|null {
-                $lockedArticle = Article::query()->whereKey($article->id)->lockForUpdate()->firstOrFail();
-                $slug = $payload['title'] === $lockedArticle->title
-                    ? $lockedArticle->slug
-                    : ArticleWorkflow::generateUniqueSlug($payload['title'], (int) $lockedArticle->id);
-                $excerpt = $payload['excerpt'] !== '' ? $payload['excerpt'] : mb_substr(strip_tags($payload['content']), 0, 200, 'UTF-8');
-                $currentRiskHash = $this->articleRiskScanner->contentHash([
-                    'title' => $lockedArticle->title,
-                    'excerpt' => $lockedArticle->excerpt,
-                    'content' => $lockedArticle->content,
-                    'keywords' => $lockedArticle->keywords,
-                    'meta_description' => $lockedArticle->meta_description,
-                ]);
-                $nextRiskHash = $this->articleRiskScanner->contentHash([
-                    'title' => $payload['title'],
-                    'excerpt' => $excerpt,
-                    'content' => $payload['content'],
-                    'keywords' => $payload['keywords'],
-                    'meta_description' => $payload['meta_description'],
-                ]);
-                $contentChanged = ! hash_equals($currentRiskHash, $nextRiskHash);
-                $preservePublishedWorkflow = $runAiQualityAfterSave
-                    && ! $contentChanged
-                    && in_array((string) $lockedArticle->status, ['private', 'published'], true);
-                if (! $runAiQualityAfterSave
-                    && (string) $lockedArticle->status === 'published'
-                    && $contentChanged) {
-                    try {
-                        $this->articleAiQualityGate->check($lockedArticle, 'published_content_update');
-                    } catch (ArticleAiQualityGateException $exception) {
-                        $article = $lockedArticle;
-
-                        return $exception;
-                    }
+            $gateRejection = DB::transaction(function () use (&$article, &$publishRejectedByReview, $payload, $adminId, $runAiQualityAfterSave, $canManageProtectedWorkflows): ArticleRiskGateException|ArticleAiQualityGateException|null {
+                if ($article->task_id) {
+                    Task::withTrashed()->whereKey($article->task_id)->lockForUpdate()->first();
                 }
+                $lockedArticle = Article::query()->whereKey($article->id)->lockForUpdate()->firstOrFail();
+                $before = clone $lockedArticle;
+                if (isset($payload['workflow_version']) && (int) $payload['workflow_version'] !== (int) $lockedArticle->workflow_version) {
+                    throw new \RuntimeException('workflow_version_conflict');
+                }
+                app(UrlChangeGuard::class)->article($lockedArticle, $payload, Admin::query()->find($adminId));
+                $slug = $lockedArticle->slug;
+                foreach (ArticleContentIdentity::FIELDS as $field) {
+                    $payload[$field] = ArticleContentIdentity::preserveStored($lockedArticle->getAttribute($field), $payload[$field]);
+                }
+                $contentChanged = ! ArticleContentIdentity::same($lockedArticle, $payload);
+                // 原本就没有摘要且其他内容未改时不自动补写，避免“什么都没改”也触发重新质检和审核。
+                $excerpt = $payload['excerpt'] !== '' || ! $contentChanged
+                    ? $payload['excerpt']
+                    : mb_substr(strip_tags($payload['content']), 0, 200, 'UTF-8');
                 $lockedArticle->fill([
                     'title' => $payload['title'],
                     'slug' => $slug,
@@ -829,9 +874,6 @@ class ArticleController extends Controller
                     'meta_description' => $payload['meta_description'],
                     'category_id' => (int) $payload['category_id'],
                     'author_id' => (int) $payload['author_id'],
-                    'status' => $preservePublishedWorkflow ? $lockedArticle->status : 'draft',
-                    'review_status' => $preservePublishedWorkflow ? $lockedArticle->review_status : 'pending',
-                    'published_at' => $preservePublishedWorkflow ? $lockedArticle->published_at : null,
                     'is_hot' => (bool) ($payload['is_hot'] ?? false),
                     'is_featured' => (bool) ($payload['is_featured'] ?? false),
                     'ai_quality_policy_version' => $contentChanged
@@ -894,6 +936,7 @@ class ArticleController extends Controller
                 }
 
                 if ($contentChanged) {
+                    $lockedArticle = $this->articleWorkflowTransitionService->contentChanged($lockedArticle, $adminId);
                     $this->articleAiQualityInvalidationService->invalidateArticle(
                         $lockedArticle,
                         'article_content_changed',
@@ -908,25 +951,30 @@ class ArticleController extends Controller
                 ) {
                     $this->articleRiskScanner->record($lockedArticle, 'admin_save', $adminId);
                 }
-                if ($this->requiresRiskGate($payload)) {
-                    try {
-                        $lockedArticle = $this->transitionGatedArticle($lockedArticle, $workflowState, $payload, 'admin_save', $adminId);
-                    } catch (ArticleRiskGateException|ArticleAiQualityGateException $exception) {
-                        $article = $lockedArticle;
-                        if ($runAiQualityAfterSave && $exception instanceof ArticleAiQualityGateException) {
-                            $this->hostedFingerprints->synchronizeLockedArticle($lockedArticle);
-
-                            return null;
-                        }
-
-                        return $exception;
+                try {
+                    $lockedArticle = $this->applyHumanFormActions($lockedArticle, $payload, $adminId, $publishRejectedByReview);
+                } catch (ArticleRiskGateException|ArticleAiQualityGateException $exception) {
+                    $article = $lockedArticle;
+                    app(ArticleAiQualityGate::class)->assertVisibleTextAllowed($before, $lockedArticle->refresh());
+                    if ($contentChanged && $lockedArticle->status === 'published') {
+                        throw $exception;
                     }
-                } else {
-                    $lockedArticle->update([
-                        'status' => $workflowState['status'],
-                        'review_status' => $workflowState['review_status'],
-                        'published_at' => $workflowState['published_at'],
-                    ]);
+                    if ($runAiQualityAfterSave && $exception instanceof ArticleAiQualityGateException) {
+                        $this->hostedFingerprints->synchronizeLockedArticle($lockedArticle);
+
+                        return null;
+                    }
+
+                    return $exception;
+                }
+                // 按保存后的状态判断：同时改为草稿的文章已不再展示，可以保存任意正文。
+                app(ArticleAiQualityGate::class)->assertVisibleTextAllowed($before, $lockedArticle);
+                if ($contentChanged && $lockedArticle->status === 'published') {
+                    app(ArticlePublicationQualityGate::class)->check($lockedArticle, 'published_content_update', $adminId);
+                    $eligibility = app(ArticlePublicationEligibilityService::class);
+                    if ($eligibility->manualReviewRequired($lockedArticle) && ! $eligibility->hasCurrentApproval($lockedArticle)) {
+                        throw new \RuntimeException('新正文需要重新审核；请先保留为草稿再编辑。');
+                    }
                 }
                 $this->hostedFingerprints->synchronizeLockedArticle($lockedArticle);
                 $article = $lockedArticle;
@@ -943,7 +991,7 @@ class ArticleController extends Controller
                         $article,
                         trigger: 'admin_manual',
                         auditAdminId: $adminId,
-                        requestedWorkflowState: $workflowState,
+                        requestedWorkflowState: $payload['status'] === 'published' ? $workflowState : null,
                         rejectWhenOptimizationActive: true,
                     );
                 } catch (Throwable $exception) {
@@ -960,21 +1008,75 @@ class ArticleController extends Controller
                     ->route('admin.articles.edit', ['articleId' => $articleId])
                     ->with('message', __('admin.articles.ai_quality.recheck_queued'));
             }
-            if ($article->status === 'published') {
-                $this->distributionOrchestrator->enqueueForArticle($article);
-            }
         } catch (ArticleRiskGateException|ArticleAiQualityGateException $e) {
-            return redirect()
-                ->route('admin.articles.edit', ['articleId' => $articleId])
-                ->withInput()
-                ->withErrors($e->getMessage());
+            // 已发布文章的修改在检查通过前不会上线，整次编辑回滚并保留表单内容；其他情况修改已保存，只是暂未发布。
+            $editRolledBack = ! (($gateRejection ?? null) instanceof Throwable);
+            $response = redirect()->route('admin.articles.edit', ['articleId' => $articleId]);
+
+            return $editRolledBack
+                ? $response->withInput()->withErrors(__('article_quality_flow.saved.published_edit_rejected', ['reason' => $e->getMessage()]))
+                : $response->withErrors(__('article_quality_flow.saved.not_published', ['reason' => $e->getMessage()]));
+        } catch (\RuntimeException $e) {
+            $reasonKey = 'article_workflow.reason.'.$e->getMessage();
+            $message = Lang::has($reasonKey)
+                ? __($reasonKey)
+                : __('admin.article_edit.error.update_exception', ['message' => $e->getMessage()]);
+
+            return back()->withInput()->withErrors($message);
         } catch (Throwable $e) {
             return back()->withInput()->withErrors(__('admin.article_edit.error.update_exception', ['message' => $e->getMessage()]));
         }
 
-        return redirect()
-            ->route('admin.articles.edit', ['articleId' => $articleId])
-            ->with('message', __('admin.article_edit.message.update_success'));
+        $response = redirect()->route('admin.articles.edit', ['articleId' => $articleId]);
+        if ($publishRejectedByReview) {
+            return $response->withErrors(__('article_quality_flow.saved.review_rejected'));
+        }
+
+        return $response->with('message', $payload['status'] === 'published' && $article->publication_intent === 'immediate'
+            ? $this->pendingPublicationMessage($article->fresh())
+            : __('admin.article_edit.message.update_success'));
+    }
+
+    /** 立即发布请求已保存但条件未满足时，说明还在等什么，而不是只提示“保存成功”。 */
+    private function pendingPublicationMessage(Article $article): string
+    {
+        $reasons = app(ArticlePublicationEligibilityService::class)->evaluate($article)['blocking_reasons'];
+
+        return in_array('manual_review_required', $reasons, true)
+            ? __('article_quality_flow.saved.waiting_review')
+            : __('article_quality_flow.saved.waiting_quality');
+    }
+
+    /**
+     * 编辑页顶部“现在卡在哪、下一步做什么、谁可以放行”。
+     *
+     * @return array<string,mixed>
+     */
+    private function publicationFlowViewData(Request $request, Article $article): array
+    {
+        $admin = $request->user('admin');
+        $workflow = app(ArticlePublicationEligibilityService::class)->evaluate($article);
+        $assessment = app(ArticleAiQualityReleaseService::class)->assess($article);
+        $ledger = app(ArticleAiQualityReleaseLedger::class);
+        $previous = $ledger->previous($article);
+        $hostedOnly = $ledger->isHostedArticle($article) && ! ($admin instanceof Admin && $admin->canManageProtectedWorkflows());
+        $mayRelease = $admin instanceof Admin
+            && $admin->hasPermission('articles.manage')
+            && ! $hostedOnly;
+
+        return [
+            'workflow' => $workflow,
+            'release_level' => $workflow['quality_release'] === null ? $assessment['level'] : null,
+            'release_blocker' => $assessment['code'],
+            'workflow_version' => (int) $article->workflow_version,
+            'check_id' => (int) $assessment['check']?->id,
+            'release_refused' => $assessment['refused'],
+            'release_hosted_only' => $hostedOnly,
+            'can_release' => $mayRelease && ($assessment['permission'] === null || $admin->hasPermission($assessment['permission'])),
+            'previous_reason' => $workflow['quality_release'] === null ? (string) $previous?->reason : '',
+            'judge_is_writer' => $article->latestAiQualityCheck !== null && $article->task !== null
+                && (int) $article->latestAiQualityCheck->ai_model_id === (int) $article->task->ai_model_id,
+        ];
     }
 
     /**
@@ -1079,26 +1181,21 @@ class ArticleController extends Controller
      *     trashed: bool
      * }  $filters
      */
-    private function queryArticles(array $filters): LengthAwarePaginator
+    private function queryArticles(array $filters, ?ProjectScope $projectScope = null): LengthAwarePaginator
     {
         $query = ($filters['trashed'] ?? false)
             ? Article::onlyTrashed()
             : Article::query();
 
+        if ($projectScope instanceof ProjectScope && $projectScope->shouldFilterQueries()) {
+            app(ProjectScopedQueryService::class)->applyArticlesScope($query, $projectScope);
+        }
+
         $query->with([
-            'task:id,name,need_review,ai_quality_enabled',
+            'task',
             'author:id,name',
-            'category:id,name',
-            'latestAiQualityCheck' => fn ($qualityQuery) => $qualityQuery->select([
-                'article_ai_quality_checks.id',
-                'article_ai_quality_checks.article_id',
-                'article_ai_quality_checks.status',
-                'article_ai_quality_checks.decision',
-                'article_ai_quality_checks.score',
-                'article_ai_quality_checks.is_overridden',
-                'article_ai_quality_checks.input_fingerprint',
-                'article_ai_quality_checks.finished_at',
-            ]),
+            'category:id,name,slug',
+            'latestAiQualityCheck', 'latestRiskScan', 'latestPublicationHandoff', 'latestAiOptimizationRun',
             'distributions.channel:id,name,domain',
             'syncedRemoteDistributions.channel:id,name,domain',
         ])->withCount([
@@ -1127,13 +1224,17 @@ class ArticleController extends Controller
 
         if (($filters['trashed'] ?? false) === false && $filters['ai_quality_status'] !== '') {
             $qualityStatus = $filters['ai_quality_status'];
+            if ($qualityStatus !== 'disabled') {
+                $query->where(fn ($enabled) => $enabled->whereHas('task', fn ($taskQuery) => $taskQuery->where('ai_quality_enabled', true))
+                    ->orWhere(fn ($independent) => $independent->whereDoesntHave('task')->where('ai_quality_required_at_creation', true)));
+            }
             if (in_array($qualityStatus, ['passed', 'needs_review', 'blocked'], true)) {
                 $query->whereHas('latestAiQualityCheck', fn ($checkQuery) => $checkQuery
                     ->where('status', 'completed')
                     ->where('decision', $qualityStatus));
             } elseif ($qualityStatus === 'pending') {
                 $query->where(function ($enabledQuery): void {
-                    $enabledQuery->where('ai_quality_required_at_creation', true)
+                    $enabledQuery->where(fn ($independent) => $independent->whereDoesntHave('task')->where('ai_quality_required_at_creation', true))
                         ->orWhereHas('task', fn ($taskQuery) => $taskQuery->where('ai_quality_enabled', true));
                 })
                     ->where(function ($pendingQuery): void {
@@ -1150,8 +1251,8 @@ class ArticleController extends Controller
                 $query->whereHas('latestAiQualityCheck', fn ($checkQuery) => $checkQuery
                     ->where('status', 'stale'));
             } else {
-                $query->where('ai_quality_required_at_creation', false)
-                    ->whereDoesntHave('task', fn ($taskQuery) => $taskQuery->where('ai_quality_enabled', true));
+                $query->where(fn ($disabled) => $disabled->whereHas('task', fn ($taskQuery) => $taskQuery->where('ai_quality_enabled', false))
+                    ->orWhere(fn ($independent) => $independent->whereDoesntHave('task')->where('ai_quality_required_at_creation', false)));
             }
         }
 
@@ -1203,9 +1304,15 @@ class ArticleController extends Controller
     /**
      * @return array{total: int, published: int, draft: int, pending_review: int, observed: int, today: int}
      */
-    private function loadStats(): array
+    private function loadStats(?ProjectScope $projectScope = null, bool $publishedOnly = false): array
     {
         $baseQuery = Article::query();
+        if ($projectScope instanceof ProjectScope && $projectScope->shouldFilterQueries()) {
+            app(ProjectScopedQueryService::class)->applyArticlesScope($baseQuery, $projectScope);
+        }
+        if ($publishedOnly) {
+            $baseQuery->where('status', 'published');
+        }
 
         return [
             'total' => (clone $baseQuery)->count(),
@@ -1220,23 +1327,36 @@ class ArticleController extends Controller
     /**
      * @return array{trashed_total: int}
      */
-    private function loadTrashStats(): array
+    private function loadTrashStats(?ProjectScope $projectScope = null): array
     {
+        $query = Article::onlyTrashed();
+        if ($projectScope instanceof ProjectScope && $projectScope->shouldFilterQueries()) {
+            app(ProjectScopedQueryService::class)->applyArticlesScope($query, $projectScope);
+        }
+
         return [
-            'trashed_total' => Article::onlyTrashed()->count(),
+            'trashed_total' => $query->count(),
         ];
     }
 
     /**
      * @return array<int, array{id: int, name: string, domain: string, status: string}>
      */
-    private function loadDistributionChannelOptions(): array
+    private function loadDistributionChannelOptions(?ProjectScope $projectScope = null): array
     {
         try {
-            return DistributionChannel::query()
+            $query = DistributionChannel::query()
                 ->select(['id', 'name', 'domain', 'status'])
                 ->orderByRaw("CASE WHEN status = 'active' THEN 0 ELSE 1 END")
-                ->orderBy('name')
+                ->orderBy('name');
+            if ($projectScope instanceof ProjectScope && $projectScope->shouldFilterQueries()) {
+                if ($projectScope->distributionChannelIds === []) {
+                    return [];
+                }
+                $query->whereIn('id', $projectScope->distributionChannelIds);
+            }
+
+            return $query
                 ->get()
                 ->map(fn (DistributionChannel $channel): array => [
                     'id' => (int) $channel->id,
@@ -1276,12 +1396,17 @@ class ArticleController extends Controller
     /**
      * @return array<int, array{id: int, name: string}>
      */
-    private function loadTaskOptions(): array
+    private function loadTaskOptions(?ProjectScope $projectScope = null): array
     {
         try {
-            return Task::query()
+            $query = Task::query()
                 ->select(['id', 'name'])
-                ->orderBy('name')
+                ->orderBy('name');
+            if ($projectScope instanceof ProjectScope && $projectScope->shouldFilterQueries()) {
+                app(ProjectScopedQueryService::class)->applyTasksScope($query, $projectScope);
+            }
+
+            return $query
                 ->get()
                 ->map(fn (Task $task): array => [
                     'id' => (int) $task->id,
@@ -1291,6 +1416,72 @@ class ArticleController extends Controller
         } catch (QueryException) {
             return [];
         }
+    }
+
+    /**
+     * @param  list<int>  $articleIds
+     */
+    private function assertArticlesInProjectScope(Request $request, array $articleIds, bool $trashed = false): void
+    {
+        $admin = $request->user('admin');
+        if (! $admin instanceof Admin || ! $admin->usesAssignedProjectScope()) {
+            return;
+        }
+
+        $ids = array_values(array_unique(array_filter(array_map('intval', $articleIds), static fn (int $id): bool => $id > 0)));
+        if ($ids === []) {
+            return;
+        }
+
+        $scope = app(ProjectContextResolver::class)->fullAuthorizedScope($admin);
+        $baseQuery = $trashed ? Article::onlyTrashed() : Article::query();
+        $existingIds = (clone $baseQuery)->whereIn('id', $ids)->pluck('id')->all();
+        if ($existingIds === []) {
+            return;
+        }
+
+        $scopedQuery = $trashed ? Article::onlyTrashed() : Article::query();
+        app(ProjectScopedQueryService::class)->applyArticlesScope($scopedQuery, $scope);
+        $allowedCount = $scopedQuery->whereIn('id', $existingIds)->count();
+
+        abort_if($allowedCount !== count($existingIds), 403, 'Forbidden');
+    }
+
+    private function resolveProjectIdForCreation(Request $request): ?int
+    {
+        $admin = $request->user('admin');
+        if (! $admin instanceof Admin) {
+            return null;
+        }
+
+        $resolver = app(ProjectContextResolver::class);
+        if (! $resolver->tablesReady()) {
+            return null;
+        }
+
+        $requestedProjectId = (int) $request->input('project_id', 0);
+        if ($requestedProjectId > 0) {
+            abort_unless($resolver->canAccessProject($admin, $requestedProjectId), 403, 'Forbidden');
+
+            return $requestedProjectId;
+        }
+
+        $scope = $resolver->resolveScope($admin, $request, rememberInSession: false);
+        if ($admin->usesAssignedProjectScope()) {
+            abort_if($scope->isEmpty, 403, 'Forbidden');
+        }
+
+        if ($scope->selectedProject instanceof Project) {
+            return (int) $scope->selectedProject->id;
+        }
+
+        if ($scope->projectIds !== []) {
+            return (int) $scope->projectIds[0];
+        }
+
+        $defaultId = Project::query()->where('is_default', true)->value('id');
+
+        return $defaultId ? (int) $defaultId : null;
     }
 
     /**
@@ -1462,8 +1653,9 @@ class ArticleController extends Controller
             'meta_description' => ['nullable', 'string', 'max:500'],
             'category_id' => ['required', 'integer', 'min:1'],
             'author_id' => ['required', 'integer', 'min:1'],
-            'status' => ['required', 'string', 'in:draft,published,private'],
-            'review_status' => ['required', 'string', 'in:pending,approved,rejected,auto_approved'],
+            'status' => ['required', 'string', $isEdit ? 'in:keep,draft,published,private,scheduled' : 'in:draft,published,private'],
+            'workflow_version' => ['nullable', 'integer', 'min:0'],
+            'review_status' => ['required', 'string', $isEdit ? 'in:keep,pending,approved,rejected,auto_approved' : 'in:pending,approved,rejected,auto_approved'],
             'risk_override_reason' => ['nullable', 'string', 'max:1000'],
             'is_hot' => ['nullable', 'boolean'],
             'is_featured' => ['nullable', 'boolean'],
@@ -1481,6 +1673,9 @@ class ArticleController extends Controller
             'author_id.min' => __($keyPrefix.'.author_required'),
         ]);
 
+        foreach (['excerpt', 'keywords', 'meta_description'] as $optional) {
+            $validated[$optional] ??= '';
+        }
         if ($cleanAiGenerated || (bool) ($validated['is_ai_generated'] ?? false)) {
             $validated = $this->articleCitationMarkerCleaner->cleanArticleFields($validated);
             if (trim((string) $validated['content']) === '') {
@@ -1524,46 +1719,55 @@ class ArticleController extends Controller
         return $reason === '' ? null : $reason;
     }
 
-    /** @param array<string, mixed> $payload */
-    private function requiresRiskGate(array $payload): bool
-    {
-        return $payload['status'] === 'published'
-            || in_array($payload['review_status'], ['approved', 'auto_approved'], true);
-    }
-
     /**
-     * @param  array{status: string, review_status: string, published_at: mixed}  $workflowState
      * @param  array<string, mixed>  $payload
      */
-    private function transitionGatedArticle(
+    private function applyHumanFormActions(
         Article $article,
-        array $workflowState,
         array $payload,
-        string $trigger,
         int $adminId,
+        bool &$publishRejectedByReview = false,
     ): Article {
-        $allowsOverride = $payload['review_status'] === 'approved';
+        $reviewAction = match ($payload['review_status']) {
+            'approved', 'auto_approved' => 'approve',
+            'rejected' => 'reject',
+            'pending' => 'revoke',
+            default => null,
+        };
+        if ($reviewAction !== null) {
+            $article = $this->articleWorkflowTransitionService->humanAction($article, $reviewAction, $adminId, expectedVersion: (int) $article->workflow_version);
+        }
+        if ($payload['status'] === 'keep') {
+            return $article;
+        }
+        $publicationAction = match ($payload['status']) {
+            'published' => 'publish',
+            'private' => 'private',
+            'scheduled' => 'schedule',
+            default => 'hold',
+        };
 
-        return $this->articleWorkflowTransitionService->transition(
-            $article,
-            $workflowState,
-            $trigger,
-            $allowsOverride ? $adminId : null,
-            $allowsOverride ? ($payload['risk_override_reason'] ?? null) : null,
-            $allowsOverride,
-        );
+        try {
+            return $this->articleWorkflowTransitionService->humanAction(
+                $article, $publicationAction, $adminId, $payload['risk_override_reason'] ?? null, (int) $article->workflow_version,
+            );
+        } catch (\RuntimeException $exception) {
+            if ($exception->getMessage() !== 'article_not_publishable' || $article->status === 'published') {
+                throw $exception;
+            }
+            if ($article->review_status === 'rejected') {
+                $publishRejectedByReview = true;
+
+                return $article;
+            }
+
+            return $this->articleWorkflowTransitionService->requestImmediateWhenReady($article, (int) $article->workflow_version);
+        }
     }
 
     private function authenticatedAdminId(Request $request): int
     {
         return (int) $request->user('admin')->getAuthIdentifier();
-    }
-
-    /** @param array{status: string, review_status: string, published_at: mixed} $workflowState */
-    private function workflowStateRequiresRiskGate(array $workflowState): bool
-    {
-        return in_array($workflowState['status'], ['published', 'private'], true)
-            || in_array($workflowState['review_status'], ['approved', 'auto_approved'], true);
     }
 
     /**
@@ -1574,6 +1778,7 @@ class ArticleController extends Controller
         return collect($request->input('article_ids', []))
             ->map(static fn ($id): int => (int) $id)
             ->filter(static fn (int $id): bool => $id > 0)
+            ->unique()
             ->values()
             ->all();
     }
@@ -1581,136 +1786,107 @@ class ArticleController extends Controller
     /**
      * @param  array<int, int>  $articleIds
      */
-    private function handleBatchUpdateStatus(Request $request, array $articleIds, ?string $riskOverrideReason): RedirectResponse
+    private function handleBatchUpdateStatus(Request $request, array $articleIds, ?string $riskOverrideReason): RedirectResponse|JsonResponse
     {
-        $newStatus = (string) $request->input('new_status', '');
-        if (! in_array($newStatus, ['draft', 'published', 'private'], true)) {
-            return back()->withErrors(__('admin.articles.message.select_status'));
-        }
+        $validated = $request->validate(['new_status' => ['required', 'in:draft,published,private,scheduled']]);
+        $action = match ($validated['new_status']) {
+            'published' => 'publish',
+            'private' => 'private',
+            'scheduled' => 'schedule',
+            default => 'hold',
+        };
 
-        $articles = Article::query()
-            ->select(['id', 'review_status', 'published_at'])
-            ->whereIn('id', $articleIds)
-            ->get();
-        $adminId = $this->authenticatedAdminId($request);
-        $rejectedCount = 0;
-        $allowedCount = 0;
-        $rejectedWorkflowState = ArticleWorkflow::normalizeState('draft', 'pending');
-
-        foreach ($articles as $article) {
-            $workflowState = ArticleWorkflow::normalizeState(
-                $newStatus,
-                (string) ($article->review_status ?? 'pending'),
-                $article->published_at?->format('Y-m-d H:i:s')
-            );
-
-            try {
-                if (in_array($workflowState['status'], ['published', 'private'], true)) {
-                    $allowsOverride = $workflowState['review_status'] === 'approved';
-                    $article = $this->articleWorkflowTransitionService->transition(
-                        $article,
-                        $workflowState,
-                        'admin_batch_status',
-                        $allowsOverride ? $adminId : null,
-                        $allowsOverride ? $riskOverrideReason : null,
-                        $allowsOverride,
-                        $rejectedWorkflowState,
-                    );
-                } else {
-                    Article::query()->whereKey((int) $article->id)->update([
-                        'status' => $workflowState['status'],
-                        'review_status' => $workflowState['review_status'],
-                        'published_at' => $workflowState['published_at'],
-                    ]);
-                }
-            } catch (ArticleRiskGateException|ArticleAiQualityGateException) {
-                $rejectedCount++;
-
-                continue;
-            }
-
-            if ($workflowState['status'] === 'published') {
-                $this->distributionOrchestrator->enqueueForArticle($article);
-            }
-            $allowedCount++;
-        }
-
-        $response = back()->with('message', __('admin.articles.message.batch_status_updated', ['count' => $allowedCount]));
-
-        return $rejectedCount > 0
-            ? $response->withErrors("Risk gate rejected {$rejectedCount} article(s).")
-            : $response;
+        return $this->performBatchHumanAction($request, $articleIds, $action, $riskOverrideReason);
     }
 
-    /**
-     * @param  array<int, int>  $articleIds
-     */
-    private function handleBatchUpdateReview(Request $request, array $articleIds, ?string $riskOverrideReason): RedirectResponse
+    /** @param list<int> $articleIds */
+    private function handleBatchUpdateReview(Request $request, array $articleIds, ?string $riskOverrideReason): RedirectResponse|JsonResponse
     {
-        $reviewStatus = (string) $request->input('review_status', '');
-        if (! in_array($reviewStatus, ['pending', 'approved', 'rejected', 'auto_approved'], true)) {
-            return back()->withErrors(__('admin.articles.message.select_review'));
-        }
+        $validated = $request->validate(['review_status' => ['required', 'in:pending,approved,rejected,auto_approved']]);
+        $action = match ($validated['review_status']) {
+            'rejected' => 'reject',
+            'pending' => 'revoke',
+            default => 'approve',
+        };
 
-        $articles = Article::query()
-            ->with(['task:id,need_review'])
-            ->select(['id', 'status', 'review_status', 'published_at', 'task_id'])
-            ->whereIn('id', $articleIds)
-            ->get();
-        $adminId = $this->authenticatedAdminId($request);
-        $rejectedCount = 0;
-        $allowedCount = 0;
-        $rejectedWorkflowState = ArticleWorkflow::normalizeState('draft', 'pending');
+        return $this->performBatchHumanAction($request, $articleIds, $action, $riskOverrideReason);
+    }
 
-        foreach ($articles as $article) {
-            $desiredStatus = (string) ($article->status ?? 'draft');
-            $needsReview = (int) ($article->task->need_review ?? 0);
-            if (in_array($reviewStatus, ['approved', 'auto_approved'], true) && ($reviewStatus === 'auto_approved' || $needsReview === 0)) {
-                $desiredStatus = 'published';
-            }
-
-            $workflowState = ArticleWorkflow::normalizeState(
-                $desiredStatus,
-                $reviewStatus,
-                $article->published_at?->format('Y-m-d H:i:s')
-            );
-
-            try {
-                if ($this->workflowStateRequiresRiskGate($workflowState)) {
-                    $allowsOverride = $workflowState['review_status'] === 'approved';
-                    $article = $this->articleWorkflowTransitionService->transition(
-                        $article,
-                        $workflowState,
-                        'admin_batch_review',
-                        $allowsOverride ? $adminId : null,
-                        $allowsOverride ? $riskOverrideReason : null,
-                        $allowsOverride,
-                        $rejectedWorkflowState,
+    /** @param list<int> $articleIds */
+    private function performBatchHumanAction(Request $request, array $articleIds, string $action, ?string $note): RedirectResponse|JsonResponse
+    {
+        $request->validate([
+            'article_ids' => ['required', 'array', 'max:500'],
+            'article_ids.*' => ['integer', 'min:1'],
+            'workflow_versions' => ['sometimes', 'array'],
+            'workflow_versions.*' => ['integer', 'min:0'],
+        ]);
+        $articles = Article::query()->whereIn('id', $articleIds)->get()->keyBy('id');
+        $totals = ['total' => count($articleIds), 'success' => 0, 'unchanged' => 0, 'blocked' => 0, 'conflict' => 0, 'failed' => 0];
+        $results = [];
+        foreach ($articleIds as $articleId) {
+            $article = $articles->get($articleId);
+            $result = ['article_id' => $articleId, 'status' => 'failed', 'reason' => 'article_unavailable', 'actual_state' => null];
+            if ($article instanceof Article) {
+                $before = $this->articleActionState($article);
+                try {
+                    $version = $request->input('workflow_versions.'.$articleId, (int) $article->workflow_version);
+                    $article = $this->articleWorkflowTransitionService->humanAction(
+                        $article, $action, $this->authenticatedAdminId($request), $note, (int) $version,
                     );
-                } else {
-                    Article::query()->whereKey((int) $article->id)->update([
-                        'status' => $workflowState['status'],
-                        'review_status' => $workflowState['review_status'],
-                        'published_at' => $workflowState['published_at'],
-                    ]);
+                    $after = $this->articleActionState($article);
+                    $unchanged = $before['status'] === $after['status']
+                        && $before['review_status'] === $after['review_status']
+                        && $before['publication_intent'] === $after['publication_intent'];
+                    $result['status'] = $unchanged ? 'unchanged' : 'success';
+                    $result['reason'] = $unchanged ? 'already_applied' : ($action === 'publish' && $after['publication_intent'] === 'immediate' ? 'waiting_checks' : 'action_applied');
+                } catch (ArticleAiQualityGateException $exception) {
+                    $result['status'] = 'blocked';
+                    $result['reason'] = $exception->getErrorCode();
+                    $result['message'] = $exception->getMessage();
+                } catch (ArticleRiskGateException) {
+                    $result['status'] = 'blocked';
+                    $result['reason'] = 'article_risk_blocked';
+                } catch (\RuntimeException $exception) {
+                    $reason = $exception->getMessage();
+                    if ($reason === 'workflow_version_conflict') {
+                        $result['status'] = 'conflict';
+                    } elseif (in_array($reason, ['article_not_publishable', 'task_unavailable', 'task_draft_only'], true)) {
+                        $result['status'] = 'blocked';
+                    } else {
+                        report($exception);
+                        $reason = 'action_failed';
+                    }
+                    $result['reason'] = $reason;
+                } catch (Throwable $exception) {
+                    report($exception);
+                    $result['reason'] = 'action_failed';
                 }
-            } catch (ArticleRiskGateException|ArticleAiQualityGateException) {
-                $rejectedCount++;
-
-                continue;
+                $current = Article::query()->find($articleId);
+                $result['actual_state'] = $current instanceof Article ? $this->articleActionState($current) : null;
             }
-
-            if ($workflowState['status'] === 'published') {
-                $this->distributionOrchestrator->enqueueForArticle($article);
-            }
-            $allowedCount++;
+            $reasonKey = 'article_workflow.reason.'.$result['reason'];
+            $result['message'] ??= Lang::has($reasonKey) ? __($reasonKey) : __('article_workflow.reason.blocked');
+            $totals[$result['status']]++;
+            $results[] = $result;
+        }
+        $payload = ['results' => $results, 'totals' => $totals];
+        if ($request->expectsJson()) {
+            return response()->json($payload);
         }
 
-        $response = back()->with('message', __('admin.articles.message.batch_review_updated', ['count' => $allowedCount]));
+        return back()->with('article_batch_results', $payload)->with('message', __('article_workflow.batch_summary', $totals));
+    }
 
-        return $rejectedCount > 0
-            ? $response->withErrors("Risk gate rejected {$rejectedCount} article(s).")
-            : $response;
+    /** @return array{status:string,review_status:string,publication_intent:string,workflow_version:int} */
+    private function articleActionState(Article $article): array
+    {
+        return [
+            'status' => (string) $article->status,
+            'review_status' => (string) $article->review_status,
+            'publication_intent' => (string) $article->publication_intent,
+            'workflow_version' => (int) $article->workflow_version,
+        ];
     }
 
     /**

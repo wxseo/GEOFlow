@@ -131,7 +131,7 @@ class WorkerExecutionServicePromptTest extends TestCase
             'QRQC',
             '请写一篇实践指南。',
             '行业知识片段。',
-            "【企业品牌资产】\n- 资产名称：BIQS\n### 产品能力\nQRQC 闭环管理\n### 批准使用的官方链接\n- https://www.biqs.cn/products/qrqc"
+            brandContext: "【企业品牌资产】\n- 资产名称：BIQS\n### 产品能力\nQRQC 闭环管理\n### 批准使用的官方链接\n- https://www.biqs.cn/products/qrqc"
         );
 
         $this->assertStringContainsString('【已审核的品牌与产品资产】', $prompt);
@@ -155,17 +155,32 @@ class WorkerExecutionServicePromptTest extends TestCase
         $this->assertStringContainsString('标题：AI CRM 到底是什么？', $prompt);
     }
 
+    public function test_worker_prompt_forwards_image_context_to_renderer(): void
+    {
+        $prompt = $this->renderContentPrompt(
+            'AI CRM 到底是什么？',
+            'AI CRM',
+            '请写一篇文章。',
+            '',
+            '- 门店实拍 | /storage/uploads/storefront.jpg'
+        );
+
+        $this->assertStringContainsString('配图使用规则', $prompt);
+        $this->assertStringContainsString('- 门店实拍 | /storage/uploads/storefront.jpg', $prompt);
+    }
+
     private function renderContentPrompt(
         string $title,
         string $keyword,
         ?string $promptContent,
         string $knowledgeContext,
+        string $imageContext = '',
         string $brandContext = '',
     ): string {
         $service = app(WorkerExecutionService::class);
         $method = new ReflectionMethod($service, 'buildContentPrompt');
         $method->setAccessible(true);
 
-        return (string) $method->invoke($service, $title, $keyword, $promptContent, $knowledgeContext, $brandContext);
+        return (string) $method->invoke($service, $title, $keyword, $promptContent, $knowledgeContext, $imageContext, $brandContext);
     }
 }

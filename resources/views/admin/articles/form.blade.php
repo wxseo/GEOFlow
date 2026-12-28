@@ -65,8 +65,8 @@
         'content' => old('content', (string) ($articleForm['content'] ?? '')),
         'keywords' => old('keywords', (string) ($articleForm['keywords'] ?? '')),
         'meta_description' => old('meta_description', (string) ($articleForm['meta_description'] ?? '')),
-        'status' => old('status', (string) ($articleForm['status'] ?? 'draft')),
-        'review_status' => old('review_status', (string) ($articleForm['review_status'] ?? 'pending')),
+        'status' => old('status', $isEdit ? 'keep' : 'draft'),
+        'review_status' => old('review_status', $isEdit ? 'keep' : 'pending'),
         'category_id' => old('category_id', (string) ($articleForm['category_id'] ?? '')),
         'author_id' => old('author_id', (string) ($articleForm['author_id'] ?? '')),
         'slug' => (string) ($articleForm['slug'] ?? ''),
@@ -83,8 +83,8 @@
         'has_content' => trim((string) $formData['content']) !== '',
         'has_keywords' => trim((string) $formData['keywords']) !== '',
         'has_meta_description' => trim((string) $formData['meta_description']) !== '',
-        'is_published' => $formData['status'] === 'published',
-        'is_reviewed' => in_array($formData['review_status'], ['approved', 'auto_approved'], true),
+        'is_published' => ($formData['status'] === 'keep' ? ($articleForm['status'] ?? 'draft') : $formData['status']) === 'published',
+        'is_reviewed' => in_array($formData['review_status'] === 'keep' ? ($articleForm['review_status'] ?? 'pending') : $formData['review_status'], ['approved', 'auto_approved'], true),
         'has_category' => trim((string) $formData['category_id']) !== '',
         'has_author' => trim((string) $formData['author_id']) !== '',
         'has_source_task' => trim((string) $formData['task_name']) !== '',
@@ -238,7 +238,7 @@
 @endphp
 
 @section('content')
-    <div class="px-4 sm:px-0">
+    <div class="px-4 sm:px-0" @if($isEdit) data-url-category-guard data-original-category="{{ (string) ($articleForm['category_id'] ?? '') }}" data-protected-categories="{{ json_encode($urlProtectedCategoryIds ?? []) }}" data-has-unsaved-input="{{ session()->hasOldInput('title') ? '1' : '0' }}" @endif>
         <div class="flex items-center space-x-4 mb-6">
             <a href="{{ route('admin.articles.index') }}" aria-label="{{ __('admin.common.back') }}" class="text-gray-400 hover:text-gray-600">
                 <i data-lucide="arrow-left" class="w-5 h-5"></i>
@@ -257,6 +257,7 @@
 
         <form id="article-edit-form" method="POST" action="{{ $formAction }}" class="space-y-8">
             @csrf
+            @if($isEdit)<input type="hidden" name="workflow_version" value="{{ (int) ($articleForm['workflow_version'] ?? 0) }}">@endif
             @if($isEdit)
                 @method('PUT')
             @endif
@@ -286,6 +287,9 @@
                     </section>
 
                     @if($isEdit)
+                        @include('admin.articles._publication-flow', [
+                            'showReleaseForm' => $publicationFlow['release_level'] !== null && (string) ($aiQualityCheck?->status) !== 'completed',
+                        ])
                         <section
                             id="ai-quality-result"
                             data-ai-quality-collapsible
@@ -343,7 +347,7 @@
                                         <button
                                             type="button"
                                             data-ai-optimization-open
-                                            @disabled(! $aiOptimizationFeatureEnabled || (string) $formData['status'] !== 'draft')
+                                            @disabled(! $aiOptimizationFeatureEnabled || (string) ($articleForm['status'] ?? 'draft') !== 'draft')
                                             class="inline-flex items-center justify-center rounded-md border border-blue-200 bg-blue-50 px-3.5 py-2 text-xs font-semibold text-blue-700 hover:border-blue-300 hover:bg-blue-100 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-2 disabled:cursor-not-allowed disabled:border-gray-200 disabled:bg-gray-100 disabled:text-gray-400"
                                         >
                                             <i data-lucide="wand-sparkles" class="mr-1.5 h-4 w-4"></i>
@@ -460,7 +464,6 @@
                                                     <option value="{{ $modelOption['id'] }}">{{ $modelOption['name'] }}</option>
                                                 @endforeach
                                             </select>
-                                            <i data-lucide="chevron-down" aria-hidden="true" class="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400"></i>
                                         </div>
                                     </div>
                                 @endif
@@ -696,6 +699,13 @@
                                     };
                                 @endphp
                                 <div data-ai-quality-failure class="space-y-4 px-6 py-6">
+                                    <p class="text-xs text-gray-600" data-ai-quality-diagnostics>{{ __('article_workflow.diagnostic_summary', ['check' => $aiQualityCheck->id, 'model' => $aiQualityCheck->ai_model_id, 'evidence' => data_get($aiQualityProgressData, 'diagnostics.evidence_count', 0)]) }}</p>
+                                    @if(data_get($aiQualityProgressData, 'diagnostics.failure_stage'))
+                                        <p class="text-xs text-gray-600">{{ __('article_workflow.failure_stage', ['stage' => data_get($aiQualityProgressData, 'diagnostics.failure_stage')]) }}</p>
+                                    @endif
+                                    @if(data_get($aiQualityProgressData, 'technical_retry.next_at'))
+                                        <p class="text-sm text-blue-700" data-ai-quality-retry>{{ __('article_workflow.retry_summary', ['attempt' => data_get($aiQualityProgressData, 'technical_retry.attempt', 0), 'next' => data_get($aiQualityProgressData, 'technical_retry.next_at')]) }}</p>
+                                    @endif
                                     <div class="rounded-lg border border-red-200 bg-white p-5 shadow-sm">
                                         <div class="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
                                             <div class="flex min-w-0 items-start gap-3">
@@ -859,6 +869,14 @@
                                                 @endif
                                             </div>
                                             <p class="mt-2 text-sm leading-6 text-gray-800">{{ $aiQualityCheck->summary ?: $aiQualityCheck->error_message }}</p>
+                                            @foreach((array) $aiQualityCheck->gate_reasons as $gateReason)
+                                                <p class="mt-1 text-xs text-red-600">{{ __('article_workflow.quality_blocker') }} {{ \Illuminate\Support\Facades\Lang::has('article_workflow.quality_reasons.'.$gateReason) ? __('article_workflow.quality_reasons.'.$gateReason) : __('article_workflow.quality_reason_unknown', ['code' => $gateReason]) }}</p>
+                                            @endforeach
+                                            @foreach((array) data_get($aiQualityCheck->execution_meta, 'score_policy.adjustments', []) as $adjustment)
+                                                <p class="mt-1 text-xs text-gray-500">{{ (int) $adjustment['deduction'] < 0
+                                                    ? __('article_workflow.quality_reasons.'.$adjustment['reason'])
+                                                    : __('article_workflow.quality_adjustment', ['reason' => __('article_workflow.quality_reasons.'.$adjustment['reason']), 'points' => $adjustment['deduction']]) }}</p>
+                                            @endforeach
                                             <div class="mt-4 grid gap-2 sm:grid-cols-2 xl:grid-cols-4">
                                                 @foreach($aiQualityDimensionWeights as $dimension => $weight)
                                                     @php
@@ -939,6 +957,9 @@
                                                                 </button>
                                                             </div>
                                                             <blockquote class="mt-3 rounded-md border px-3 py-2 text-sm font-medium leading-6 {{ $severityStyle['quote'] }}">“{{ $issue['quote'] ?? '' }}”</blockquote>
+                                                            @if(! empty($issue['verification']))
+                                                                <p data-issue-verification="{{ $issue['verification'] }}" class="mt-3 text-xs text-gray-600"><span class="font-semibold">{{ __('article_quality_flow.verification.label') }}：</span>{{ __('article_quality_flow.verification.'.$issue['verification']) }}</p>
+                                                            @endif
                                                             <div class="mt-3 grid gap-3 text-sm lg:grid-cols-2">
                                                                 @if(! empty($issue['reason']))
                                                                     <div><span class="font-semibold text-gray-900">{{ __('admin.articles.ai_quality.reason') }}：</span><span class="text-gray-700">{{ $issue['reason'] }}</span></div>
@@ -990,16 +1011,8 @@
                                         </div>
                                     @endif
 
-                                    @if((string) $aiQualityCheck->decision === 'needs_review' && ! $aiQualityCheck->is_overridden)
-                                        <div class="rounded-lg border border-blue-200 bg-white p-4">
-                                            <h4 class="text-sm font-semibold text-gray-900">{{ __('admin.articles.ai_quality.override_title') }}</h4>
-                                            <p class="mt-1 text-xs leading-5 text-gray-500">{{ __('admin.articles.ai_quality.override_help') }}</p>
-                                            <textarea form="article-ai-quality-override-form" name="ai_quality_override_reason" rows="3" required minlength="4" maxlength="1000" class="mt-3 block w-full rounded-md border-gray-300 shadow-sm focus:border-blue-500 focus:ring-blue-500 sm:text-sm" placeholder="{{ __('admin.articles.ai_quality.override_placeholder') }}">{{ old('ai_quality_override_reason') }}</textarea>
-                                            <button type="submit" form="article-ai-quality-override-form" data-admin-confirm-submit disabled aria-disabled="true" class="mt-3 inline-flex items-center rounded-md bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60">
-                                                <i data-lucide="user-check" class="mr-1.5 h-4 w-4"></i>
-                                                {{ __('admin.articles.ai_quality.override_action') }}
-                                            </button>
-                                        </div>
+                                    @if($publicationFlow['release_level'] !== null)
+                                        @include('admin.articles._quality-release-form')
                                     @elseif($aiQualityCheck->is_overridden)
                                         <p class="rounded-lg border border-blue-200 bg-blue-50 px-4 py-3 text-sm text-blue-800">
                                             {{ __('admin.articles.ai_quality.override_record', [
@@ -1012,7 +1025,7 @@
 
                                     @if(($aiQualityHistory ?? collect())->count() > 1)
                                         <details class="rounded-lg border border-gray-200 bg-white px-4 py-3">
-                                            <summary class="cursor-pointer text-sm font-semibold text-gray-800">{{ __('admin.articles.ai_quality.history') }}</summary>
+                                            <summary class="gf-disclosure cursor-pointer text-sm font-semibold text-gray-800">{{ __('admin.articles.ai_quality.history') }}</summary>
                                             <div class="mt-3 grid gap-3">
                                                 @foreach($aiQualityHistory as $historyCheck)
                                                     @continue((int) $historyCheck->id === (int) $aiQualityCheck->id)
@@ -1021,7 +1034,7 @@
                                                         $historySnapshot = is_array($historyCheck->article_snapshot) ? $historyCheck->article_snapshot : [];
                                                     @endphp
                                                     <details data-ai-quality-history-check="{{ $historyCheck->id }}" class="rounded-lg border border-gray-200 bg-gray-50 px-4 py-3">
-                                                        <summary class="cursor-pointer text-sm font-medium text-gray-800">
+                                                        <summary class="gf-disclosure cursor-pointer text-sm font-medium text-gray-800">
                                                             {{ __('admin.articles.ai_quality.history_item', [
                                                                 'id' => $historyCheck->id,
                                                                 'status' => __('admin.articles.ai_quality.status_'.$historyCheck->status),
@@ -1207,7 +1220,6 @@
                                                         <option value="{{ $knowledgeBaseOption['id'] }}">{{ $knowledgeBaseOption['name'] }}</option>
                                                     @endforeach
                                                 </select>
-                                                <i data-lucide="chevron-down" aria-hidden="true" class="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400"></i>
                                             </div>
                                         </div>
                                         <div class="min-w-0">
@@ -1219,7 +1231,6 @@
                                                         <option value="{{ $promptOption['id'] }}">{{ $promptOption['name'] }}</option>
                                                     @endforeach
                                                 </select>
-                                                <i data-lucide="chevron-down" aria-hidden="true" class="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400"></i>
                                             </div>
                                         </div>
                                         <div class="min-w-0">
@@ -1231,7 +1242,6 @@
                                                         <option value="{{ $modelOption['id'] }}">{{ $modelOption['name'] }}</option>
                                                     @endforeach
                                                 </select>
-                                                <i data-lucide="chevron-down" aria-hidden="true" class="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400"></i>
                                             </div>
                                         </div>
                                         <div class="flex items-end md:col-span-3 xl:col-span-1">
@@ -1442,20 +1452,22 @@
                             <div>
                                 <label for="status" class="block text-sm font-medium text-gray-700">{{ __($i18nRoot.'.field.publish_status') }}</label>
                                 <select id="status" name="status" class="mt-1 block w-full border-gray-300 rounded-md shadow-sm focus:ring-blue-500 focus:border-blue-500 sm:text-sm">
-                                    <option value="draft" @selected($formData['status'] === 'draft')>{{ __('admin.articles.status.draft') }}</option>
-                                    <option value="published" @selected($formData['status'] === 'published')>{{ __('admin.articles.status.published') }}</option>
-                                    <option value="private" @selected($formData['status'] === 'private')>{{ __('admin.articles.status.private') }}</option>
+                                    @if($isEdit)<option value="keep" @selected($formData['status'] === 'keep')>{{ __('article_workflow.keep_publication') }} · {{ __('admin.articles.status.'.($articleForm['status'] ?? 'draft')) }}</option>@endif
+                                    <option value="draft" @selected($formData['status'] === 'draft')>{{ __('article_workflow.hold') }}</option>
+                                    <option value="published" @selected($formData['status'] === 'published')>{{ __('article_workflow.publish') }}</option>
+                                    @if(!empty($articleForm['task_name']) && ($articleForm['task_allows_schedule'] ?? true))<option value="scheduled" @selected($formData['status'] === 'scheduled')>{{ __('article_workflow.schedule') }}</option>@endif
+                                    <option value="private" @selected($formData['status'] === 'private')>{{ __('article_workflow.private') }}</option>
                                 </select>
                             </div>
                             <div>
                                 <label for="review_status" class="block text-sm font-medium text-gray-700">{{ __($i18nRoot.'.field.review_status') }}</label>
                                 <select id="review_status" name="review_status" class="mt-1 block w-full border-gray-300 rounded-md shadow-sm focus:ring-blue-500 focus:border-blue-500 sm:text-sm">
+                                    @if($isEdit)<option value="keep" @selected($formData['review_status'] === 'keep')>{{ __('article_workflow.keep_review') }} · {{ __('admin.articles.review.'.($articleForm['review_status'] ?? 'pending')) }}</option>@endif
                                     <option value="pending" @selected($formData['review_status'] === 'pending')>{{ __('admin.articles.review.pending') }}</option>
                                     <option value="approved" @selected($formData['review_status'] === 'approved')>{{ __('admin.articles.review.approved') }}</option>
                                     <option value="rejected" @selected($formData['review_status'] === 'rejected')>{{ __('admin.articles.review.rejected') }}</option>
-                                    <option value="auto_approved" @selected($formData['review_status'] === 'auto_approved')>{{ __('admin.articles.review.auto_approved') }}</option>
                                 </select>
-                                <p class="mt-2 text-xs text-gray-500">{{ __($i18nRoot.'.help.review_status') }}</p>
+                                <p class="mt-2 text-xs text-gray-500">{{ __('article_workflow.review_help') }}</p>
                             </div>
                             <div>
                                 <label for="risk_override_reason" class="block text-sm font-medium text-gray-700">{{ __('admin.articles.quality_scorecard.risk_override_reason') }}</label>
@@ -1498,6 +1510,18 @@
                                         <option value="{{ (int) $category['id'] }}" @selected($formData['category_id'] === (string) $category['id'])>{{ $category['name'] }}</option>
                                     @endforeach
                                 </select>
+                                @if ($isEdit && ($urlProtectedCategoryIds ?? []) !== [])
+                                    <div class="mt-3 space-y-3 rounded-md bg-amber-50 p-3 text-sm leading-6 text-amber-950" data-url-category-warning tabindex="-1" hidden>
+                                        <p>{{ __('url_change.ui.article_move_help') }}</p>
+                                        <button type="button" class="min-h-10 font-semibold underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-blue-600" data-url-category-restore>{{ __('url_change.ui.restore_category') }}</button>
+                                        @if (auth('admin')->user()?->isSuperAdmin())
+                                            <button type="submit" form="article-url-category-check" class="min-h-10 rounded-lg border border-amber-300 bg-white px-3 py-2 text-left font-semibold text-amber-900 active:scale-[.96] disabled:opacity-50" data-url-category-check disabled>{{ __('url_change.ui.article_move') }}</button>
+                                        @else
+                                            <p>{{ __('url_change.ui.permission') }}</p>
+                                        @endif
+                                    </div>
+                                    <noscript><p class="mt-2 text-sm leading-6 text-amber-900">{{ __('url_change.ui.no_js') }}</p></noscript>
+                                @endif
                             </div>
                             <div>
                                 <label for="author_id" class="block text-sm font-medium text-gray-700">{{ __($i18nRoot.'.field.author') }} *</label>
@@ -1523,7 +1547,7 @@
                                 <div>{{ __('admin.article_edit.info.published_at') }}: {{ $formData['published_at'] !== '' ? $formData['published_at'] : '-' }}</div>
                             </div>
                         </div>
-                        @if($canCreateManualPublication && in_array((string) $formData['review_status'], ['approved', 'auto_approved'], true))
+                        @if($canCreateManualPublication && in_array((string) ($articleForm['review_status'] ?? $formData['review_status']), ['approved', 'auto_approved'], true))
                             <a href="{{ route('admin.manual-publications.create', ['article_id' => (int) $articleId]) }}" class="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-purple-600 px-4 py-3 text-sm font-semibold text-white hover:bg-purple-700">
                                 <i data-lucide="send" class="h-4 w-4"></i>
                                 {{ __('admin.manual_publications.article_action') }}
@@ -1542,6 +1566,11 @@
                 </div>
             </div>
         </form>
+        @if ($isEdit && ($urlProtectedCategoryIds ?? []) !== [] && auth('admin')->user()?->isSuperAdmin())
+            <form id="article-url-category-check" method="POST" action="{{ route('admin.url-changes.store') }}" data-url-category-form>
+                @csrf<input type="hidden" name="operation" value="article_category"><input type="hidden" name="target_id" value="{{ (int) $articleId }}"><input type="hidden" name="value" value="" data-url-category-value>
+            </form>
+        @endif
         @if(! $isEdit)
             <div id="article-title-picker-modal" class="fixed inset-0 z-[80] hidden items-center justify-center p-4 sm:p-6" aria-hidden="true">
                 <div class="absolute inset-0 bg-[rgba(15,23,42,0.48)]" data-title-picker-close></div>
@@ -1819,6 +1848,15 @@
             const quickImageInput = document.getElementById('article-editor-quick-image-input');
             const contextMenu = document.getElementById('article-editor-context-menu');
             let editor = null;
+            // 编辑器加载时会重排 Markdown。只要人没有改动内容，就提交原文，避免“打开后直接保存”让质检和审核失效。
+            const pristineMarkdown = textarea?.value ?? '';
+            let pristineEditorValue = null;
+
+            function submittedMarkdown() {
+                const current = editor.getValue();
+
+                return current === pristineEditorValue ? pristineMarkdown : current;
+            }
             let currentFile = null;
             let currentObjectUrl = null;
             let cropper = null;
@@ -2466,7 +2504,7 @@
                     window.requestAnimationFrame(saveEditorRange);
                 },
                 after: function () {
-                    textarea.value = editor.getValue();
+                    pristineEditorValue = editor.getValue();
                     saveEditorRange();
                     window.geoArticleEditorAssistantBridge = {
                         getValue: getCurrentMarkdown,
@@ -2487,7 +2525,7 @@
             if (form) {
                 form.addEventListener('submit', function () {
                     if (editor) {
-                        textarea.value = editor.getValue();
+                        textarea.value = submittedMarkdown();
                     }
                 });
             }

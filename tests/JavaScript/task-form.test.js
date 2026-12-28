@@ -351,10 +351,65 @@ function fixture(fetchImpl, reducedMotion = true, options = {}) {
         GeoFlowAdminUi: { refreshIcons: true },
     };
 
+    options.configureForm?.(form);
     initializeTaskForm(root, { fetchImpl, ...options });
 
     return { articleLimit, dialog, dialogElements, draftLimit, form, loopMode, status, submitButton, submitLabel, titleLibrary };
 }
+
+test('manual review preserves editable cadence and quality controls enforce supported combinations', () => {
+    const review = new FakeElement();
+    review.checked = true;
+    const interval = new FakeElement();
+    interval.value = '15';
+    const quality = new FakeElement();
+    quality.checked = true;
+    const sampling = new FakeElement();
+    sampling.checked = true;
+    const optimization = new FakeElement();
+    optimization.dataset.available = 'true';
+    const optimize = new FakeElement();
+    const level = new FakeElement();
+    level.value = 'excellent_90';
+    const mode = new FakeElement();
+    mode.value = 'chunk';
+    const view = fixture(async () => ({}), true, { configureForm(form) {
+        Object.entries({
+            '#need_review': review,
+            '#publish_interval': interval,
+            '[data-ai-quality-toggle]': quality,
+            '[data-ai-quality-settings]': new FakeElement(),
+            '[data-ai-quality-timeout-sampling]': sampling,
+            '[data-ai-quality-optimization]': optimization,
+            '[data-ai-quality-optimization-toggle]': optimize,
+            '[data-retrieval-mode-input]:checked': mode,
+        }).forEach(([selector, element]) => form.selectors.set(selector, element));
+        form.selectorLists.set('[data-ai-quality-optimization-level]', [level]);
+        form.selectorLists.set('[data-retrieval-mode-input]', [mode]);
+    } });
+
+    assert.equal(interval.disabled, false);
+    assert.equal(interval.value, '15');
+    assert.equal(sampling.checked, true);
+    optimize.checked = true;
+    optimize.dispatch('change');
+    assert.equal(sampling.checked, false);
+    assert.equal(sampling.disabled, true);
+    optimize.checked = false;
+    optimize.dispatch('change');
+    assert.equal(level.disabled, true);
+    assert.equal(level.value, 'excellent_90');
+    mode.value = 'knowledge_broad';
+    mode.dispatch('change');
+    assert.equal(sampling.disabled, true);
+    optimization.dataset.available = 'false';
+    view.form.dispatch('ai-quality-retrieval-changed');
+    assert.equal(optimize.disabled, true);
+    quality.checked = false;
+    quality.dispatch('change');
+    assert.equal(sampling.checked, false);
+    assert.equal(interval.disabled, false);
+});
 
 test('successful readiness check submits once and locks duplicate submission', async () => {
     let resolveFetch;
@@ -523,4 +578,89 @@ test('a confirmation blocked by native validation cannot bypass the next readine
     await flush();
 
     assert.equal(fetchCount, 2);
+});
+
+test('selecting draft_only disables distribution controls and switches workflow preview to local drafts', () => {
+    const form = new FakeForm();
+    const localAndDistRadio = new FakeElement();
+    localAndDistRadio.value = 'local_and_distribution';
+    localAndDistRadio.checked = true;
+    const draftOnlyRadio = new FakeElement();
+    draftOnlyRadio.value = 'draft_only';
+    draftOnlyRadio.checked = false;
+
+    const strategyInput = new FakeElement();
+    const strategyCard = new FakeElement();
+    const channelInput = new FakeElement();
+    channelInput.checked = true;
+    const channelCard = new FakeElement();
+    channelInput.selectors.set('closest:[data-distribution-channel-card]', channelCard);
+    const channelCount = new FakeElement();
+    const selectAllButton = new FakeElement();
+    const clearButton = new FakeElement();
+    const workflow = new FakeElement();
+    workflow.dataset = {
+        manualLabel: '人工审核通过 → 按发布间隔发布',
+        autoLabel: '无需人工审核 → 按发布间隔发布',
+        draftOnlyLabel: '仅保存到本地草稿箱（不自动发布）',
+    };
+    const workflowTail = new FakeElement();
+    const cadence = new FakeElement();
+    const publishInterval = new FakeElement();
+    publishInterval.value = '30';
+
+    form.querySelector = (selector) => {
+        if (selector === 'input[name="publish_scope"]:checked') {
+            return draftOnlyRadio.checked ? draftOnlyRadio : localAndDistRadio;
+        }
+        return form.selectors.get(selector) ?? null;
+    };
+    Object.entries({
+        '[data-distribution-channel-count]': channelCount,
+        '[data-distribution-channel-select-all]': selectAllButton,
+        '[data-distribution-channel-clear]': clearButton,
+        '[data-ai-quality-workflow]': workflow,
+        '[data-ai-quality-workflow-tail]': workflowTail,
+        '[data-task-publish-cadence]': cadence,
+        '#publish_interval': publishInterval,
+    }).forEach(([selector, element]) => form.selectors.set(selector, element));
+    form.selectorLists.set('[data-publish-scope-option]', [localAndDistRadio, draftOnlyRadio]);
+    form.selectorLists.set('[data-distribution-strategy-input]', [strategyInput]);
+    form.selectorLists.set('[data-distribution-strategy-card]', [strategyCard]);
+    form.selectorLists.set('[data-distribution-channel-input]', [channelInput]);
+
+    const i18n = new FakeElement(JSON.stringify({
+        distributionCount: '已选择 __COUNT__',
+        publishCadence: '每 __MINUTES__ 分钟发布一篇',
+        publishCadenceDraftOnly: '当前为不发布模式：仅保存到本地草稿箱',
+    }));
+    const root = {
+        querySelector(selector) {
+            if (selector === '[data-task-form]') return form;
+            if (selector === '[data-task-form-i18n]') return i18n;
+            return null;
+        },
+        createElement: () => new FakeElement(),
+    };
+    globalThis.window = { matchMedia: () => ({ matches: true }), fetch: async () => ({ ok: true, json: async () => ({}) }) };
+
+    initializeTaskForm(root);
+    assert.equal(strategyInput.disabled, false);
+    assert.equal(channelInput.disabled, false);
+    assert.equal(channelInput.checked, true);
+    assert.equal(workflowTail.textContent, '无需人工审核 → 按发布间隔发布');
+    assert.equal(cadence.textContent, '每 30 分钟发布一篇');
+
+    localAndDistRadio.checked = false;
+    draftOnlyRadio.checked = true;
+    draftOnlyRadio.dispatch('change');
+
+    assert.equal(strategyInput.disabled, true);
+    assert.equal(channelInput.disabled, true);
+    assert.equal(channelInput.checked, false);
+    assert.equal(selectAllButton.disabled, true);
+    assert.equal(clearButton.disabled, true);
+    assert.equal(channelCount.textContent, '已选择 0');
+    assert.equal(workflowTail.textContent, '仅保存到本地草稿箱（不自动发布）');
+    assert.equal(cadence.textContent, '当前为不发布模式：仅保存到本地草稿箱');
 });

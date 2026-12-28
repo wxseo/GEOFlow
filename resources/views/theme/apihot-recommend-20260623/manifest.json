@@ -2,7 +2,7 @@
   "id": "apihot-recommend-20260623",
   "name": "API热点网精选推荐",
   "version": "1.0.0",
-  "description": "A GEOFlow frontend theme for API recommendation portals, with a full static-style recommendation homepage, dynamic latest-article section, and NetEase-derived list/detail page contracts.",
+  "description": "面向 API 推荐站的 GEOFlow 前端主题，提供完整静态风格的推荐首页、动态最新文章区块，以及源自网易风格的文章列表与详情页结构。",
   "templates": [
     "layout",
     "home",
@@ -25,5 +25,29 @@
     "/category/{slug}",
     "/article/{slug}",
     "/about"
-  ]
+  ],
+    "topic": {
+        "contract": 1,
+        "layouts": [
+            {
+                "id": "default",
+                "name": "标准聚合",
+                "view": "site.topics.templates.default"
+            },
+            {
+                "id": "guide",
+                "name": "阅读指南",
+                "view": "site.topics.templates.guide"
+            },
+            {
+                "id": "roundup",
+                "name": "资讯盘点",
+                "view": "site.topics.templates.roundup"
+            }
+        ],
+        "homepage_module": {
+            "view": "site.partials.topic-home",
+            "enabled": true
+        }
+    }
 }

@@ -24,6 +24,7 @@ class CommandMatrixTest extends TestCase
         mkdir($this->root.'/home', 0700, true);
         mkdir($this->root.'/cwd', 0700, true);
         file_put_contents($this->root.'/payload.json', '{"name":"sample","ids":[3]}');
+        file_put_contents($this->root.'/task-payload.json', '{"name":"sample","ids":[3],"need_review":true}');
         file_put_contents($this->root.'/image.png', 'image bytes');
     }
 
@@ -39,6 +40,7 @@ class CommandMatrixTest extends TestCase
     {
         $tokens = array_map(fn (string $token): string => strtr($token, [
             '{json}' => $this->root.'/payload.json',
+            '{task_json}' => $this->root.'/task-payload.json',
             '{image}' => $this->root.'/image.png',
         ]), $contract['tokens']);
         $tokens = array_merge($tokens, ['--base-url', 'https://api.example.com']);
@@ -67,8 +69,13 @@ class CommandMatrixTest extends TestCase
         $status = $dispatcher->dispatch($tokens, $input, new BufferedOutput, new BufferedOutput);
 
         $this->assertSame(0, $status);
-        $this->assertCount(1, $factory->recorded());
-        $request = $factory->recorded()[0][0];
+        $discovers = $contract['auth'] && ! in_array($contract['method'], ['GET', 'HEAD'], true);
+        $this->assertCount($discovers ? 2 : 1, $factory->recorded());
+        if ($discovers) {
+            $this->assertSame('GET', $factory->recorded()[0][0]->method());
+            $this->assertSame('https://api.example.com/api/v1/auth/session', $factory->recorded()[0][0]->url());
+        }
+        $request = $factory->recorded()->last()[0];
         $this->assertSame($contract['method'], $request->method());
         $this->assertSame('https://api.example.com/api/v1/'.$contract['target'], $request->url());
         $this->assertTrue($request->hasHeader('Accept', 'application/json'));
@@ -105,11 +112,11 @@ class CommandMatrixTest extends TestCase
     }
 
     #[Test]
-    public function public_contract_keeps_37_operations_on_35_routes(): void
+    public function public_contract_keeps_41_operations_on_39_routes(): void
     {
-        $this->assertCount(37, self::contracts());
-        $this->assertCount(37, OperationRegistry::all());
-        $this->assertCount(35, OperationRegistry::routeSignatures());
+        $this->assertCount(41, self::contracts());
+        $this->assertCount(41, OperationRegistry::all());
+        $this->assertCount(39, OperationRegistry::routeSignatures());
     }
 
     /** @return iterable<string,array{array<string,mixed>}> */
@@ -147,11 +154,11 @@ class CommandMatrixTest extends TestCase
             'catalog' => self::contract(['catalog'], 'GET', 'catalog'),
             'task.list' => self::contract(['task', 'list'], 'GET', 'tasks?page=1&per_page=20'),
             'task.create' => self::contract(
-                ['task', 'create', '--json', '{json}'],
+                ['task', 'create', '--json', '{task_json}'],
                 'POST',
                 'tasks',
                 idempotencyKey: 'task-create-1',
-                body: ['name' => 'sample', 'ids' => [3]],
+                body: ['name' => 'sample', 'ids' => [3], 'need_review' => true],
             ),
             'task.get' => self::contract(['task', 'get', '7'], 'GET', 'tasks/7'),
             'task.update' => self::contract(
@@ -280,6 +287,20 @@ class CommandMatrixTest extends TestCase
                 idempotencyKey: 'article-publish-10',
                 body: [],
             ),
+            'article.schedule' => self::contract(
+                ['article', 'schedule', '10'],
+                'POST',
+                'articles/10/schedule',
+                idempotencyKey: 'article-schedule-10',
+                body: [],
+            ),
+            'article.hold' => self::contract(
+                ['article', 'hold', '10', '--status', 'private'],
+                'POST',
+                'articles/10/hold',
+                idempotencyKey: 'article-hold-10',
+                body: ['status' => 'private'],
+            ),
             'article.ai-quality-status' => self::contract(
                 ['article', 'ai-quality-status', '10'],
                 'GET',
@@ -329,6 +350,17 @@ class CommandMatrixTest extends TestCase
                 'articles/10/ai-quality/optimization/12/cancel',
                 idempotencyKey: 'article-ai-optimization-cancel-10',
                 body: [],
+            ),
+            'article.ai-optimization-rollback' => self::contract(
+                ['article', 'ai-optimization-rollback', '10', '--run-id', '12'],
+                'POST',
+                'articles/10/ai-quality/optimization/12/rollback',
+                idempotencyKey: 'article-ai-optimization-rollback-10',
+                body: [],
+            ),
+            'article.ai-optimization-run-candidate' => self::contract(
+                ['article', 'ai-optimization-run-candidate', '10', '--run-id', '12'],
+                'GET', 'articles/10/ai-quality/optimization/12/candidate',
             ),
             'article.trash' => self::contract(
                 ['article', 'trash', '10'],

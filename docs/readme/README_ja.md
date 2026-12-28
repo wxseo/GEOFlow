@@ -1,21 +1,31 @@
-# GEOFlow 3.1
+# GEOFlow 3.3.1
 
 > Languages: [简体中文](../../README.md) | [English](README_en.md) | [日本語](README_ja.md) | [Español](README_es.md) | [Русский](README_ru.md) | [Português (BR)](README_pt_BR.md)
 
+## 60秒でわかるGEOFlow
+
+信頼できるナレッジからAIコンテンツ制作、品質チェック、人によるレビュー、複数サイトへの配信まで、GEOFlowの運用フローを紹介します。
+
+https://github.com/user-attachments/assets/8dbbf34e-e9c1-4139-977a-8e78394e34d9
+
+*中国語の紹介動画 · 60秒*
+
+---
+
 > 企業サイト向けのオープンソースGEO運用プラットフォーム
 
-GEOFlowは、信頼できるナレッジ、AIコンテンツ制作、品質ゲート、人によるレビュー、複数サイトへの配信、分析を一つの運用フローにつなぎます。ブランド、グロース、コンテンツの各チームは、企業サイト、GEOコンテンツチャンネル、業界情報サイト、社内コンテンツ運用基盤を構築し、資料、判断、公開結果、運用データを同じシステムで管理できます。
+GEOFlowは、企業ナレッジの取り込み、AIによる記事・特集の制作、画像選択、品質検査、人によるレビュー、複数サイトへの配信、AI可視性分析を一つの運用フローにつなぎます。ブランド、グロース、コンテンツの各チームは、企業サイト、GEOチャンネル、業界情報サイト、社内運用基盤を構築し、情報源、コンテンツの版、公開結果、運用データを同じ管理画面で扱えます。
 
-[クイックスタート](#クイックスタート) · [画面プレビュー](#画面プレビュー) · [主要機能](#geoflow-30の主要機能) · [デプロイガイド](../deployment/DEPLOYMENT.md) · [変更履歴](../CHANGELOG_en.md) · [公式サイト](https://www.geoflow.me)
+[クイックスタート](#クイックスタート) · [画面プレビュー](#画面プレビュー) · [主要機能](#geoflow-331の主要機能) · [デプロイガイド](../deployment/DEPLOYMENT.md) · [変更履歴](../CHANGELOG_en.md) · [公式サイト](https://www.geoflow.me)
 
-[![Source version](https://img.shields.io/badge/source-3.1.0-2563eb)](../../version.json)
+[![Source version](https://img.shields.io/badge/source-3.3.1-2563eb)](../../version.json)
 [![Latest release](https://img.shields.io/github/v/release/yaojingang/GEOFlow?display_name=tag)](https://github.com/yaojingang/GEOFlow/releases/latest)
 [![PHP](https://img.shields.io/badge/PHP-8.3%2B-777bb4)](https://www.php.net/)
 [![CI](https://github.com/yaojingang/GEOFlow/actions/workflows/ci.yml/badge.svg)](https://github.com/yaojingang/GEOFlow/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-AGPL--3.0-blue.svg)](../../LICENSE)
 [![GitHub stars](https://img.shields.io/github/stars/yaojingang/GEOFlow?style=social)](https://github.com/yaojingang/GEOFlow/stargazers)
 
-> **バージョンについて：** 現在は `3.1.x` 系列です。`main` ブランチでは開発が続いており、未リリースの変更が含まれる場合があります。正確なソースバージョンは [`version.json`](../../version.json)、正式リリースとアップグレード手順は [GitHub Releases](https://github.com/yaojingang/GEOFlow/releases) を参照してください。本番環境では安定版リリースを使用するか、レビュー済みコミットに固定してください。
+> **バージョンについて：** 現在のソース版は安定版 `3.3.1` です。正確なバージョンは [`version.json`](../../version.json)、配布パッケージとアップグレード手順は [GitHub Releases](https://github.com/yaojingang/GEOFlow/releases) を参照してください。`main` には継続して更新が入るため、デプロイ時はリリースタグまたはレビュー済みコミットに固定してください。
 
 ---
 
@@ -64,27 +74,41 @@ flowchart LR
 
 ---
 
-## GEOFlow 3.0の主要機能
+## GEOFlow 3.3.1の主要機能
 
-| 機能 | 3.0での運用方法 |
-|------|------------------|
-| 信頼できるナレッジとコンテンツ制作 | ナレッジベース、タイトル、キーワード、画像、著者、プロンプト、AIモデルを集中管理します。構造化チャンク、任意の意味計画、ベクトル検索、安定したフォールバックに対応します。 |
-| AI品質ゲート | ナレッジ根拠、データと引用、広告ルール、公開文脈を検査します。項目別スコア、原文位置、法規根拠、修正案、履歴を保存します。要確認、ブロック、異常、期限切れの結果を持つ記事は下書きに留まります。 |
-| レビューと運用連携 | 下書き、レビュー、公開、ごみ箱、Markdown一括出力を管理します。手動投稿ワークスペースは、投稿者情報、アカウント参照、担当者、予定時刻、リスク、実行証跡、監査履歴を保存します。 |
-| 企業サイトと複数サイト配信 | ローカルフロントエンドはSEOメタデータ、Open Graph、Schema、sitemap、`llms.txt` を出力します。ホストサイト、GEOFlow Agent、WordPress REST、汎用HTTP APIに配信できます。 |
-| 分析と運用保守 | コンテンツ、配信、アクセス、上位記事、AIクローラー、推移を分析します。独立したUpdaterが署名付き更新、完全バックアップ、環境検証、復元ポイントへのロールバックを担当します。 |
-| チームと開発者向け機能 | Admin UI V3は6言語、レスポンシブ表示、PWA、画像付きヘルプに対応します。API v1、GEOFlow CLI、同梱Agent Skillから自動化と拡張を行えます。 |
+| 機能 | 現在の運用方法 |
+|------|----------------|
+| ナレッジとコンテンツ制作 | TXT、Markdown、DOCX、PDF、PPTXを取り込み、ナレッジ、タイトル、キーワード、画像、著者、プロンプト、モデルを管理し、ベクトル検索、画像選択、プロンプトのリアルタイムテストを利用できます。 |
+| AI品質ゲート | 根拠、データ、引用、広告ルール、公開文脈を検査し、スコア、原文位置、修正案、履歴を保存します。自動最適化、スコアによる承認、人によるレビューに対応します。 |
+| 特集と継続的な更新 | 既存記事を特集にまとめ、AI生成、記事のグループ化、レビュー、公開、定期更新を行えます。カード、読書ガイド、時系列の三つのレイアウトを提供します。 |
+| レビューと運用連携 | 下書き、公開、ごみ箱、一括出力を管理します。Toutiao、Sohu、NetEaseのウェブ配信は手動作業票となり、Chromeアシスタントで取得して公開結果を返します。 |
+| 企業サイトと複数サイト配信 | SEOメタデータ、Open Graph、Schema、発見用ファイル、正規URLを出力し、テーマパッケージ、短い動画、ホストサイト、GEOFlow Agent、WordPress REST、汎用HTTP APIに対応します。 |
+| リンクプールと推薦 | 主サイトと自社ホストサイト向けに内部リンクと健全性確認済みの外部リンクを管理し、カテゴリ、キーワード、キャンペーンごとに推薦して出力・表示・クリックを計測します。 |
+| AI可視性と運用保守 | キーワードのサンプル、特集、情報源、競合、ワードクラウド、アクセス、AIクローラーを分析します。Updaterが署名付き更新、完全バックアップ、環境検証、復元を担当します。 |
+| チームと開発者向け機能 | Admin UI V3 は 6 言語、レスポンシブ表示、PWA、画像付きヘルプに対応します。API v1、CLI、Agent Skillから既存のコンテンツ操作、リモートテーマ下書き、署名付きプレビューを利用できます。 |
 
-### 3.0の主な変更
+### 3.3.1 に含まれる最近の更新
 
-- Admin UI V3で主要画面のサイドバー、トップバー、ナビゲーション、フォーム、ダイアログ、モバイル表示を統一し、静的アセットをローカル配信にしました。
-- AIワークスペースを管理画面向けの画像付きヘルプに変更しました。15テーマ、24枚の匿名化画像、72問の固定評価を収録し、現在の権限から機能リンクを生成します。
-- 記事AI品質検査を公開ゲートに接続し、検査結果、手動承認、ポリシー変更を監査可能にしました。
-- ホスト型チャンネルサイトにサブドメイン割り当て、ライフサイクル管理、記事割り当て、公開上限、失敗時の待機、技術確認、キャッシュ削除、状態照合を追加しました。
-- Chrome運用アシスタントは端末ペアリングと最小権限Tokenで手動投稿タスクを取得し、確認用の下書きを入力して実行証跡を返します。最終公開は担当者が確認します。
-- タイトルライブラリは最大10万件のAI一括生成、再開、キャンセル、再試行、重複除去に対応します。削除したタスクの監査情報は90日間保持します。
-- API v1と `bin/geoflow` はカタログ、タスク、実行履歴、素材、記事、ブラウザー運用プロトコルを扱います。
-- 独立したGEOFlow UpdaterはローカルUnix socketを使って更新、完全バックアップ、環境検証、復元ポイントへのロールバックを実行します。高リスク操作には管理者パスワードと6桁の認証コードが必要です。
+- セキュリティ強化：都市別サブサイト、タスク、AI Butler のプロジェクト分離と、ログイン、トークン、配信先サイトのパッケージ、ワンクリックデプロイの保護を強化しました。すべてのサイトで更新を推奨します。
+- タスクのスケジューリング：予約公開と記事生成を別々の経路で実行し、生成の同時実行数を枠で制御します。プロバイダーのレート制限中は再試行回数を消費せずに待機します。
+- 品質検査から公開までの流れ：編集画面に公開の進捗と次の操作を表示し、権限に応じた手動許可に対応しました。公開禁止と判定された記事を許可できるのはスーパー管理者だけです。
+- 4階層ロール権限とプロジェクト管理（SaaS V1）：スーパー管理者・管理者・スタッフ・クライアントの4ロール、プロジェクト管理センターと全体切替、ホストサイトの排他的紐付け、クライアント即時作成、分析・リード・記事・タスク・特集のプロジェクト単位分離を追加しました。
+- 都市別サブサイトと下書き専用タスク：都市ごとのサブサイト管理とフロント配信、公開前にレビューできる下書き専用生成モードを追加しました。
+- AIワークスペースへの DeepSeek Harness Agent 統合：独立した Harness ランタイム、HMAC 署名通信、マルチターンツール実行、セッション永続化、添付ファイル、保護操作の確認フローを追加しました。
+- サイトテーマの 3.x 共通互換：テーマパッケージは引き続き `3.*` を既定とし、4.0 以上のメジャーアップデートを除き 3.x 全系列でアップロード互換性を維持します。
+- 管理画面・安定性・依存関係セキュリティ：ドロップダウン余白の統一と更新通知の修正、本文生成タイムアウトの 600 秒化、GLM Preview の思考予算と診断ログ、品質スケジュール修正、および Composer・npm（`dompurify`）のセキュリティ更新を実施しました。
+
+- 特集とAI特集タスクで記事のグループ化、並べ替え、一括作成、レビュー、公開、定期更新を行い、ホーム、ナビゲーション、記事からのリンク、Sitemapに接続できます。
+- リンクプールに取り込み前の検証、推薦キャンペーン、サイト設定、テーマ適応とロールバック、出力・読者表示・クリックの計測を追加しました。
+- プロンプトのリアルタイムテストは未保存の下書きをナレッジと選題に組み合わせ、生成文のストリーミング、実行停止、AI診断の原文位置表示に対応します。
+- ナレッジベースと企業ナレッジでTXT、Markdown、DOCXに加えてPDFとPPTXからテキストを抽出できます。スキャンや画像のみの文書には事前のOCRが必要です。
+- 画像ライブラリの備考とタグを使って記事画像を選び、タスクの枚数上限を適用し、モデルが選ばなかった場合は一定間隔で挿入します。
+- Toutiao、Sohu、NetEaseは手動作業票、Chromeアシスタント、結果の記録で配信し、最終公開は担当者が確認します。
+- AI可視性に特集分類、情報源と競合の根拠、ワードクラウドの整理、過去 7 日間の成功サンプル表示と手動再取得を追加しました。
+- テーマライブラリに厳選・自作・アーカイブの区分と検証済みの短い動画を追加し、パッケージは 3.x互換を既定として最低バージョンと機能依存を確認します。
+- 記事の一括操作、スコアによる承認、自動公開、Volcengineのマルチモーダル埋め込みを修正し、ホスト別に有効化する送信プロキシと依存関係のセキュリティ更新を追加しました。
+
+利用方法は[リンクプールとプロンプトテスト](../operations/link-pool-and-prompt-test.md)、[ナレッジ取り込み](../knowledge-import.md)、[手動配信](../distribution/platform-web-assisted-publishing.md)、[AI可視性](../ai-visibility-operations.md)を参照してください。CLIとSkillはそれぞれのプレビュー版を維持し、リモートテーマの公開とロールバックの範囲は[リモート管理](../api/remote-management-preview.md)に記載しています。
 
 詳細は [中国語の変更履歴](../CHANGELOG.md) と [英語の変更履歴](../CHANGELOG_en.md) を参照してください。
 
@@ -123,8 +147,8 @@ GEOFlowは、実際の事業資料、明確なレビュー責任者、継続的�
 
 | コンポーネント | 現在のソースバージョンまたは状態 | 説明 |
 |----------------|----------------------------------|------|
-| GEOFlow Core | `3.1.0` | Laravelアプリ、管理画面、フロントエンド、API、キュー、配信システム |
-| GEOFlow CLI | `0.2.0` | `bin/geoflow` を同梱し、macOS、Linux、WSLをサポート |
+| GEOFlow Core | `3.3.1` | Laravelアプリ、管理画面、フロントエンド、API、キュー、配信システム |
+| GEOFlow CLI | `0.4.0-preview.2` | `bin/geoflow` を同梱し、macOS、Linux、WSLをサポート |
 | Chrome運用アシスタント | `0.1.0` | ソースと配布用ファイルは `browser-extension/` と `dist/browser-extension/` に配置 |
 | GEOFlow Updater | 独立コンポーネント | 対象リリースと明示的に互換性がある署名版を使用。詳細は [geoflow-updater](https://github.com/yaojingang/geoflow-updater) を参照 |
 | 配信先Agent | チャンネルごとに生成 | ホーム、記事、静的アセット、Schema、sitemap、`llms.txt` を含む設定済みPHPパッケージを生成 |
@@ -170,7 +194,8 @@ cp .env.prod.example .env.prod
 docker compose --env-file .env.prod -f docker-compose.prod.yml build
 docker compose --env-file .env.prod -f docker-compose.prod.yml up -d postgres redis
 docker compose --env-file .env.prod -f docker-compose.prod.yml up -d init
-docker compose --env-file .env.prod -f docker-compose.prod.yml up -d app web queue ai-quality-queue ai-quality-backfill-queue ai-optimization-queue knowledge-queue scheduler reverb
+docker compose --env-file .env.prod -f docker-compose.prod.yml up -d --wait ai-quality-deadlines-queue
+docker compose --env-file .env.prod -f docker-compose.prod.yml up -d app web queue ai-quality-queue ai-quality-backfill-queue ai-quality-deadlines-queue ai-optimization-queue knowledge-queue scheduler reverb generation-queue
 ```
 
 本番構成、ヘルスチェック、リバースプロキシ、復旧方法は [`docs/deployment/DEPLOYMENT.md`](../deployment/DEPLOYMENT.md) を参照してください。

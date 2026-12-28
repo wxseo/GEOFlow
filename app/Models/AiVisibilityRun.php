@@ -24,14 +24,19 @@ class AiVisibilityRun extends Model
 
     public const PROVIDER_DEEPSEEK_ANALYSIS = 'deepseek_analysis';
 
+    public const PROVIDER_TERM_CLEANUP = 'term_cleanup';
+
     public const PROVIDER_COMPETITOR_DETECTION = 'competitor_detection';
 
     public const SAMPLE_PROVIDERS = [self::PROVIDER_DEEPSEEK_ANALYSIS, self::PROVIDER_DOUBAO_ARK_RESPONSES, self::PROVIDER_DOUBAO_SEARCH_CUSTOM];
 
     protected $fillable = [
+        'project_id',
         'parent_run_id',
         'uuid',
         'keyword',
+        'ai_visibility_topic_id',
+        'keyword_hash',
         'prompt',
         'provider_type',
         'provider_key',
@@ -54,8 +59,10 @@ class AiVisibilityRun extends Model
     protected function casts(): array
     {
         return [
+            'project_id' => 'integer',
             'parent_run_id' => 'integer',
             'ai_model_id' => 'integer',
+            'ai_visibility_topic_id' => 'integer',
             'ai_source_provider_id' => 'integer',
             'latency_ms' => 'integer',
             'usage_json' => 'array',
@@ -84,6 +91,11 @@ class AiVisibilityRun extends Model
     public function sourceProvider(): BelongsTo
     {
         return $this->belongsTo(AiSourceProvider::class, 'ai_source_provider_id');
+    }
+
+    public function topic(): BelongsTo
+    {
+        return $this->belongsTo(AiVisibilityTopic::class, 'ai_visibility_topic_id');
     }
 
     public function sources(): HasMany

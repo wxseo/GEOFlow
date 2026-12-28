@@ -81,7 +81,7 @@ class AdminAiWorkerAccessArchitectureTest extends TestCase
 
         $workerGeneration = $this->methodSource('generateContent');
         $this->assertStringContainsString('persistGeneratedContent(', $workerGeneration);
-        $workerExecution = $this->methodSource('executeTask');
+        $workerExecution = $this->methodSource('generateDraftForTitle');
         $persistenceCallback = strpos($workerExecution, 'function (array $generation)');
         $businessTransaction = strpos($workerExecution, 'return DB::transaction(', $persistenceCallback === false ? 0 : $persistenceCallback);
         $this->assertIsInt($persistenceCallback);
@@ -116,7 +116,6 @@ class AdminAiWorkerAccessArchitectureTest extends TestCase
 
         $this->assertSame([
             'App\\Services\\GeoFlow\\KnowledgeRetrievalService',
-            'App\\Services\\GeoFlow\\DistributionOrchestrator',
             'App\\Services\\GeoFlow\\ArticleRiskScanner',
             'App\\Services\\GeoFlow\\ArticleWorkflowTransitionService',
             'App\\Services\\GeoFlow\\ArticleContentPromptRenderer',
@@ -130,6 +129,12 @@ class AdminAiWorkerAccessArchitectureTest extends TestCase
             'App\\Support\\GeoFlow\\AiExecutionErrorSanitizer',
             'App\\Support\\GeoFlow\\AiModelFailoverDecider',
             'App\\Services\\GeoFlow\\JobQueueService',
+            'App\\Services\\Site\\UrlChangeInspector',
+            'App\\Services\\GeoFlow\\ArticlePublicationEligibilityService',
+            'App\\Services\\Topics\\TopicTaskRunner',
+            'App\\Services\\GeoFlow\\MarkdownImagePolicy',
+            'App\\Services\\CitySubsites\\CitySubsiteSyncTaskService',
+            'App\\Services\\GeoFlow\\TaskGenerationThrottle',
         ], $dependencies);
 
         $modelBoundaryClasses = [
@@ -187,7 +192,7 @@ class AdminAiWorkerAccessArchitectureTest extends TestCase
         $expected = [
             'aiExecutionAccessGuard' => ['assertCurrent', 'assertModelCurrent', 'recordResolvedModel', 'resolveModelCandidates'],
             'aiExecutionErrorSanitizer' => ['sanitize'],
-            'aiModelFailoverDecider' => ['isPermanentProviderFailure', 'shouldFailover'],
+            'aiModelFailoverDecider' => ['isPermanentProviderFailure', 'isProviderOutage', 'shouldFailover'],
             'aiModelInvocationGateway' => ['assertReceiptCurrent', 'generate', 'maxTokens'],
             'articleAiQualityGate' => ['modelIdThatWouldBeDispatched'],
             'articleAiQualityInspectionService' => ['createOrReuse'],
@@ -195,11 +200,16 @@ class AdminAiWorkerAccessArchitectureTest extends TestCase
             'articleCitationMarkerCleaner' => ['cleanContent'],
             'articleContentPromptRenderer' => ['renderForWorker'],
             'articleRiskScanner' => ['record'],
+            'publicationEligibility' => ['fence', 'reviewStatus'],
             'articleWorkflowTransitionService' => ['transition'],
-            'distributionOrchestrator' => ['enqueueForArticle'],
+            'citySubsiteSyncTaskService' => ['run'],
             'jobQueueService' => ['completeJob', 'lockRunningJobForWorker'],
             'knowledgeRetrievalService' => ['retrieveContextBundleFromMany'],
+            'markdownImagePolicy' => ['filter'],
+            'taskGenerationThrottle' => ['cooldownSeconds', 'recordProviderFailure', 'recordSuccess', 'recordThrottled'],
             'taskTitleReadinessService' => ['inspectTask'],
+            'topicTaskRunner' => ['execute'],
+            'urlChangeInspector' => ['assertArticleCompatible'],
         ];
         foreach ($expected as &$methods) {
             sort($methods);
@@ -244,7 +254,7 @@ class AdminAiWorkerAccessArchitectureTest extends TestCase
         $this->assertLessThan($runLock, $taskLock);
 
         $publish = $this->methodSource('publishDueDraftArticle');
-        $transactionStart = strpos($publish, 'return DB::transaction(');
+        $transactionStart = strpos($publish, '$result = DB::transaction(');
         $taskLock = strpos($publish, 'lockForUpdate()', $transactionStart);
         $runLock = strpos($publish, 'lockRunningJobForWorker(', $taskLock);
         $articleLock = strpos($publish, '$article = Article::query()', $runLock);

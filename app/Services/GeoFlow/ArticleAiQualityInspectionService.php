@@ -10,7 +10,9 @@ use App\Data\Ai\AiExecutionContext;
 use App\Exceptions\AiModelAccessException;
 use App\Exceptions\ApiException;
 use App\Exceptions\ArticleAiQualityRuntimeException;
+use App\Jobs\ConvergeArticleAiQualityDeadlineJob;
 use App\Jobs\ProcessArticleAiQualityJob;
+use App\Jobs\RetryArticleAiQualityCheckJob;
 use App\Models\Admin;
 use App\Models\AiModel;
 use App\Models\AiModelUsageEvent;
@@ -27,6 +29,8 @@ use App\Services\GeoFlow\KnowledgeFacts\ArticleAtomicFactInspector;
 use App\Support\GeoFlow\AiModelFailoverDecider;
 use App\Support\GeoFlow\AiQualityRetrievalBasis;
 use App\Support\GeoFlow\AiQualityRetrievalMode;
+use App\Support\GeoFlow\ArticleContentIdentity;
+use App\Support\GeoFlow\ArticleWorkflow;
 use Carbon\CarbonInterface;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\Date;
@@ -66,6 +70,7 @@ class ArticleAiQualityInspectionService
         private readonly AiModelFailoverDecider $aiModelFailoverDecider,
         private readonly ArticleAiQualityExecutionBoundaryHook $executionBoundaryHook,
         private readonly AiModelUsageAttemptFactory $usageAttempts,
+        private readonly ArticlePublicationEligibilityService $publicationEligibility,
     ) {}
 
     public function requestManualInspection(
@@ -81,10 +86,10 @@ class ArticleAiQualityInspectionService
         ?array $aiExecutionSnapshot = null,
     ): ArticleAiQualityCheck {
         return DB::transaction(function () use ($article, $trigger, $dispatch, $auditAdminId, $apiTokenId, $requestedWorkflowState, $allowSampling, $rejectWhenOptimizationActive, $expectedPolicyVersion, $aiExecutionSnapshot): ArticleAiQualityCheck {
-            $article = Article::query()
-                ->whereKey((int) $article->id)
-                ->lockForUpdate()
-                ->firstOrFail();
+            $article = $this->lockWorkflowArticle((int) $article->id);
+            if (! $article) {
+                throw new RuntimeException('article_unavailable');
+            }
             $currentPolicyVersion = max(1, (int) $article->ai_quality_policy_version);
             if ($expectedPolicyVersion !== null && $currentPolicyVersion !== $expectedPolicyVersion) {
                 throw new ApiException(
@@ -96,13 +101,6 @@ class ArticleAiQualityInspectionService
                         'current_config_version' => $currentPolicyVersion,
                     ],
                 );
-            }
-            if ($article->task_id) {
-                $task = Task::withTrashed()->whereKey((int) $article->task_id)->lockForUpdate()->first();
-                if ($task instanceof Task) {
-                    $task->load(['qualityPrompt', 'qualityModel', 'aiModel', 'knowledgeBases']);
-                    $article->setRelation('task', $task);
-                }
             }
             if ($rejectWhenOptimizationActive && ArticleAiOptimizationRun::query()
                 ->where('article_id', (int) $article->id)
@@ -122,16 +120,16 @@ class ArticleAiQualityInspectionService
             if ($aiExecutionSnapshot === null && ! $article->task_id && ($auditAdminId ?? 0) > 0) {
                 $aiExecutionSnapshot = $this->manualQualityExecutionSnapshot($article, (int) $auditAdminId);
             }
-            $article->forceFill([
-                'ai_quality_required_at_creation' => true,
-                'ai_quality_policy_snapshot' => $this->policyResolver->snapshot($policy),
-            ]);
-
-            if ((string) $article->status === 'draft' && (string) $article->review_status !== 'rejected') {
+            if (! $article->task) {
                 $article->forceFill([
-                    'status' => 'draft',
-                    'review_status' => 'pending',
-                    'published_at' => null,
+                    'ai_quality_required_at_creation' => true,
+                    'ai_quality_policy_snapshot' => $this->policyResolver->snapshot($policy),
+                ]);
+            }
+            if (($requestedWorkflowState['status'] ?? null) === 'published') {
+                $article->forceFill([
+                    'publication_intent' => 'immediate',
+                    'workflow_version' => (int) $article->workflow_version + 1,
                 ]);
             }
             if ($article->isDirty()) {
@@ -166,6 +164,7 @@ class ArticleAiQualityInspectionService
                 'execution_meta' => array_replace($executionMeta, [
                     'manual_requests' => array_slice($manualRequests, -50),
                     'requested_workflow_state' => $requestedWorkflowState,
+                    'workflow_fence' => $this->publicationEligibility->fence($article, 'manual'),
                 ]),
             ])->save();
             $this->auditService->record('article_quality_check_requested', [
@@ -197,7 +196,7 @@ class ArticleAiQualityInspectionService
             return;
         }
 
-        $this->dispatchCheck($checkId);
+        $this->dispatchCheck($checkId, registerDeadline: true);
     }
 
     public function createOrReuse(
@@ -210,21 +209,9 @@ class ArticleAiQualityInspectionService
         ?array $aiExecutionSnapshot = null,
     ): ?ArticleAiQualityCheck {
         return DB::transaction(function () use ($article, $taskRun, $trigger, $dispatch, $force, $resolvedPolicy, $aiExecutionSnapshot): ?ArticleAiQualityCheck {
-            $article = Article::query()
-                ->whereKey((int) $article->id)
-                ->lockForUpdate()
-                ->first();
+            $article = $this->lockWorkflowArticle((int) $article->id);
             if (! $article) {
                 return null;
-            }
-            if ($resolvedPolicy === null && $article->task_id) {
-                $task = Task::withTrashed()
-                    ->whereKey((int) $article->task_id)
-                    ->lockForUpdate()
-                    ->first();
-                if ($task) {
-                    $article->setRelation('task', $task);
-                }
             }
             $policy = $resolvedPolicy ?? $this->policyResolver->resolve($article);
             if (! ($policy['required'] ?? false)) {
@@ -351,7 +338,7 @@ class ArticleAiQualityInspectionService
                         'finished_at' => now(),
                         'updated_at' => now(),
                     ]);
-                $this->holdUnpublishedArticleForReview((int) $article->id);
+
             }
 
             try {
@@ -422,6 +409,7 @@ class ArticleAiQualityInspectionService
                         'scoring_version' => $versionSelection['scoring'],
                         'execution_meta' => [
                             'trigger' => $trigger,
+                            'workflow_fence' => $this->publicationEligibility->fence($article),
                             'policy_source' => $policy['source'] ?? 'unknown',
                             'knowledge_base_ids' => array_values(array_map('intval', $policy['knowledge_base_ids'] ?? [])),
                             'model_selection_mode' => (string) ($policy['model_selection_mode'] ?? 'fixed'),
@@ -464,7 +452,7 @@ class ArticleAiQualityInspectionService
             }
 
             if ($dispatch && $check->status === 'queued') {
-                DB::afterCommit(fn () => $this->dispatchCheck((int) $check->id));
+                DB::afterCommit(fn () => $this->dispatchCheck((int) $check->id, registerDeadline: true));
             }
 
             return $check;
@@ -514,7 +502,7 @@ class ArticleAiQualityInspectionService
         bool $dispatch = true,
     ): ArticleAiQualityCheck {
         $check = DB::transaction(function () use ($article, $candidateSnapshot, $baseline, $runId, $trigger): ArticleAiQualityCheck {
-            $article = Article::query()->whereKey((int) $article->id)->lockForUpdate()->firstOrFail();
+            $article = $this->lockWorkflowArticle((int) $article->id) ?? throw new RuntimeException('article_unavailable');
             if ($article->task_id) {
                 $task = Task::withTrashed()->whereKey((int) $article->task_id)->lockForUpdate()->first();
                 if ($task instanceof Task) {
@@ -716,7 +704,7 @@ class ArticleAiQualityInspectionService
         });
 
         if ($dispatch && (string) $check->status === 'queued') {
-            DB::afterCommit(fn () => $this->dispatchCheck((int) $check->id));
+            DB::afterCommit(fn () => $this->dispatchCheck((int) $check->id, registerDeadline: true));
         }
 
         return $check;
@@ -816,12 +804,8 @@ class ArticleAiQualityInspectionService
             );
         }
         $executionVersion = (string) data_get($executionMeta, 'version_selection.execution', 'legacy');
-        $currentArticleHash = hash('sha256', json_encode(
-            $this->policyResolver->articleSnapshot($check->article),
-            JSON_UNESCAPED_UNICODE,
-        ));
         if ((string) $check->evaluation_mode !== 'optimization_candidate'
-            && ! hash_equals((string) $check->article_content_hash, $currentArticleHash)) {
+            && ! $this->inspectedTextUnchanged($check, $check->article)) {
             return $this->markStale($check);
         }
 
@@ -894,7 +878,7 @@ class ArticleAiQualityInspectionService
                         $check->article?->generation_evidence_snapshot ?? [],
                         JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES,
                     )),
-                    'retrieval_version' => 4,
+                    'retrieval_version' => 5,
                     'retrieval_mode' => (string) ($check->requested_retrieval_mode ?: AiQualityRetrievalMode::legacyDefault()),
                     'retrieval_basis_hash' => (string) $check->retrieval_basis_hash,
                     'limits' => [
@@ -1247,7 +1231,7 @@ class ArticleAiQualityInspectionService
 
                 throw $lastException ?? new RuntimeException('ai_quality_model_unavailable');
             }
-            $validated['knowledge_coverage'] = $evidenceResult['knowledge_coverage'];
+            $validated['knowledge_coverage'] = $this->combinedCoverage([$validated], $evidenceResult['knowledge_coverage']);
             $runMeta = [
                 'attempts' => $attempts,
                 'usage' => $runUsage,
@@ -1301,6 +1285,7 @@ class ArticleAiQualityInspectionService
         $atomicFacts = $this->atomicFactsFromRetrievalResult($check, $evidenceResult, $articleSnapshot, $policy);
         if ((bool) ($atomicFacts['formal'] ?? false)) {
             $aggregate['issues'] = array_values(array_merge($aggregate['issues'], (array) data_get($atomicFacts, 'inspection.issues', [])));
+            $aggregate['uncertainties'] = array_values(array_merge($aggregate['uncertainties'], (array) data_get($atomicFacts, 'inspection.uncertainties', [])));
         }
         $executionMeta['atomic_facts'] = $atomicFacts;
         $usage = $this->withRetrievalUsageBreakdown($usage, $atomicFacts);
@@ -1390,6 +1375,7 @@ class ArticleAiQualityInspectionService
                             'completed_segments' => count($validatedResults),
                             'model_attempts' => $modelAttempts,
                             'segment_runs' => $segmentRuns,
+                            'score_policy' => ['version' => ArticleAiQualityScorePolicy::VERSION, 'adjustments' => $score['score_adjustments'] ?? []],
                             'current_phase' => 'finished',
                             'timings_ms' => $timings,
                             'raw_model_output_truncated' => $rawResultsTruncated,
@@ -1412,10 +1398,7 @@ class ArticleAiQualityInspectionService
             if (in_array((string) $latest->status, ['queued', 'running'], true)
                 && (string) $latest->inspection_scope === 'full'
                 && $this->remainingDeadlineSeconds($this->primaryDeadlineAt($latest)) <= 0) {
-                $exception = new ArticleAiQualityRuntimeException('inspection_primary_deadline_exceeded', false);
-                if (! $this->tryStartSampledFallback($latest, $exception)) {
-                    $this->markFailed($latest, $exception);
-                }
+                $this->convergeDueCheck($checkId, 'primary');
 
                 return $this->latestCheck($checkId);
             }
@@ -1466,6 +1449,72 @@ class ArticleAiQualityInspectionService
         );
     }
 
+    /**
+     * 判断质检结果是否仍对应当前文章和质检依据。
+     *
+     * 只有空白或换行风格不同的正文按原质检正文比较；判定规则升级但“通过”范围不变时沿用历史结果。
+     *
+     * @param  array<string, mixed>  $policy
+     * @param  array<string, mixed>|null  $rules
+     * @param  array<string, mixed>|null  $versionSelection
+     */
+    public function checkFingerprintMatches(
+        ArticleAiQualityCheck $check,
+        Article $article,
+        array $policy,
+        ?array $rules = null,
+        ?array $versionSelection = null,
+    ): bool {
+        $versionSelection ??= $this->versionPolicy->selection((int) $article->id);
+        foreach (ArticleAiQualityScorePolicy::COMPATIBLE_VERSIONS as $version) {
+            $compatible = str_replace(
+                'decision='.ArticleAiQualityScorePolicy::VERSION,
+                'decision='.$version,
+                (string) ($versionSelection['algorithm_version'] ?? ''),
+            );
+            if ((string) $check->algorithm_version === $compatible) {
+                $versionSelection['algorithm_version'] = $compatible;
+                break;
+            }
+        }
+
+        return hash_equals((string) $check->input_fingerprint, $this->currentFingerprint(
+            $this->withInspectedText($article, $check),
+            $policy,
+            $rules ?? $this->rules(),
+            $versionSelection,
+        ));
+    }
+
+    /** 当前文章是否仍是本次质检所检查的那份正文（忽略空白和换行风格差异）。 */
+    public function inspectedTextUnchanged(ArticleAiQualityCheck $check, Article $article): bool
+    {
+        $snapshot = is_array($check->article_snapshot) ? $check->article_snapshot : [];
+        if ($snapshot === []) {
+            return hash_equals((string) $check->article_content_hash, hash('sha256', json_encode(
+                $this->policyResolver->articleSnapshot($article),
+                JSON_UNESCAPED_UNICODE,
+            )));
+        }
+
+        return (int) ($snapshot['task_id'] ?? 0) === (int) $article->task_id
+            && ArticleContentIdentity::same($article, $snapshot);
+    }
+
+    private function withInspectedText(Article $article, ArticleAiQualityCheck $check): Article
+    {
+        $snapshot = is_array($check->article_snapshot) ? $check->article_snapshot : [];
+        if ($snapshot === [] || ! $this->inspectedTextUnchanged($check, $article)) {
+            return $article;
+        }
+        $inspected = clone $article;
+        foreach (ArticleContentIdentity::fields($snapshot) as $field => $value) {
+            $inspected->setAttribute($field, $value);
+        }
+
+        return $inspected;
+    }
+
     public function tryStartSampledFallback(
         ArticleAiQualityCheck|int $check,
         Throwable $exception,
@@ -1478,95 +1527,106 @@ class ArticleAiQualityInspectionService
         }
 
         return DB::transaction(function () use ($checkId, $errorCode, $dispatch): bool {
-            $taskId = (int) (ArticleAiQualityCheck::query()->whereKey($checkId)->value('task_id') ?? 0);
-            $task = $taskId > 0
-                ? Task::query()->whereKey($taskId)->lockForUpdate()->first()
-                : null;
-            $check = ArticleAiQualityCheck::query()->whereKey($checkId)->lockForUpdate()->first();
-            $executionMeta = is_array($check?->execution_meta) ? $check->execution_meta : [];
-            [$aiExecutionSnapshot, $invalidExecutionSnapshot] = $this->qualityExecutionSnapshotForCheck($executionMeta);
-            if ($check instanceof ArticleAiQualityCheck
-                && ($invalidExecutionSnapshot
-                    || ($aiExecutionSnapshot === null && $this->aiExecutionContextFactory->identityRequired()))) {
-                $check->forceFill([
-                    'status' => 'stale',
-                    'decision' => null,
-                    'active_dedupe_key' => null,
-                    'error_code' => AiModelAccessException::AI_CONFIG_ACCESS_REVOKED,
-                    'error_message' => 'AI 执行身份已失效。',
-                    'finished_at' => now(),
-                ])->save();
+            [$task, $check] = $this->lockDeadlineCheck($checkId);
 
-                return false;
-            }
-            if ($check instanceof ArticleAiQualityCheck && $aiExecutionSnapshot !== null) {
-                $this->aiExecutionAccessGuard->assertPersistedAdminSnapshot(
-                    $aiExecutionSnapshot,
-                    $check->task_id ? (int) $check->task_id : null,
-                );
-            }
-            $policySnapshot = is_array($executionMeta['policy_snapshot'] ?? null)
-                ? $executionMeta['policy_snapshot']
-                : [];
-            if (! $check
-                || ! in_array((string) $check->status, ['queued', 'running'], true)
-                || (string) $check->inspection_scope !== 'full'
-                || ! (bool) ($policySnapshot['timeout_sampling_enabled'] ?? false)
-                || ! $task instanceof Task
-                || ! (bool) $task->ai_quality_enabled
-                || ! (bool) $task->ai_quality_timeout_sampling_enabled
-                || $this->remainingDeadlineSeconds($this->deadlineAt($check)) <= 0) {
-                return false;
-            }
+            return $check !== null && $this->startLockedSampledFallback($task, $check, $errorCode, $dispatch);
+        });
+    }
 
-            $startedAt = now();
-            $sampledDeadlineAt = $startedAt->copy()->addSeconds(
-                (int) config('geoflow.ai_quality_sampled_fallback_seconds', 45)
-                + (int) config('geoflow.ai_quality_persistence_reserve_seconds', 10),
-            );
-            $finalDeadlineAt = $this->deadlineAt($check);
-            if ($sampledDeadlineAt->gt($finalDeadlineAt)) {
-                $sampledDeadlineAt = $finalDeadlineAt->copy();
-            }
-            ArticleAiQualitySegment::query()
-                ->where('article_ai_quality_check_id', $checkId)
-                ->whereIn('status', ['queued', 'running', 'failed'])
-                ->update([
-                    'status' => 'cancelled',
-                    'error_code' => 'sampled_fallback_started',
-                    'error_message' => '完整质检未完成，本分段已因抽样降级而取消。',
-                    'finished_at' => $startedAt,
-                    'updated_at' => $startedAt,
-                ]);
+    /** @return array{?Task, ?ArticleAiQualityCheck} */
+    private function lockDeadlineCheck(int $checkId): array
+    {
+        $taskId = (int) ArticleAiQualityCheck::query()->whereKey($checkId)->value('task_id');
+        $task = $taskId > 0 ? Task::query()->whereKey($taskId)->lockForUpdate()->first() : null;
+        $check = ArticleAiQualityCheck::query()->whereKey($checkId)->lockForUpdate()->first();
 
-            $executionMeta['current_phase'] = 'sampling_queued';
-            $executionMeta['fallback'] = [
-                'trigger_code' => $errorCode,
-                'started_at' => $startedAt->toIso8601String(),
-                'algorithm_version' => ArticleAiQualitySampleBuilder::ALGORITHM_VERSION,
-            ];
+        return [$task, $check];
+    }
+
+    private function startLockedSampledFallback(?Task $task, ArticleAiQualityCheck $check, string $errorCode, bool $dispatch): bool
+    {
+        $checkId = (int) $check->id;
+        $executionMeta = is_array($check->execution_meta) ? $check->execution_meta : [];
+        [$aiExecutionSnapshot, $invalidExecutionSnapshot] = $this->qualityExecutionSnapshotForCheck($executionMeta);
+        if ($invalidExecutionSnapshot
+            || ($aiExecutionSnapshot === null && $this->aiExecutionContextFactory->identityRequired())) {
             $check->forceFill([
-                'status' => 'queued',
+                'status' => 'stale',
                 'decision' => null,
-                'score' => null,
-                'dimension_scores' => null,
-                'inspection_scope' => 'fallback_sampled',
-                'fallback_trigger_code' => $errorCode,
-                'sampled_deadline_at' => $sampledDeadlineAt,
-                'coverage_meta' => null,
-                'error_code' => null,
-                'error_message' => null,
-                'execution_meta' => $executionMeta,
-                'finished_at' => null,
-                'updated_at' => $startedAt,
+                'active_dedupe_key' => null,
+                'error_code' => AiModelAccessException::AI_CONFIG_ACCESS_REVOKED,
+                'error_message' => 'AI 执行身份已失效。',
+                'finished_at' => now(),
             ])->save();
 
-            if ($dispatch) {
-                DB::afterCommit(fn () => $this->dispatchCheck($checkId));
-            }
+            return false;
+        }
+        if ($aiExecutionSnapshot !== null) {
+            $this->aiExecutionAccessGuard->assertPersistedAdminSnapshot(
+                $aiExecutionSnapshot,
+                $check->task_id ? (int) $check->task_id : null,
+            );
+        }
+        $policySnapshot = is_array($executionMeta['policy_snapshot'] ?? null)
+            ? $executionMeta['policy_snapshot']
+            : [];
+        if (! in_array((string) $check->status, ['queued', 'running'], true)
+            || (string) $check->inspection_scope !== 'full'
+            || ! (bool) ($policySnapshot['timeout_sampling_enabled'] ?? false)
+            || ! $task instanceof Task
+            || ! (bool) $task->ai_quality_enabled
+            || ! (bool) $task->ai_quality_timeout_sampling_enabled
+            || $this->remainingDeadlineSeconds($this->deadlineAt($check)) <= 0) {
+            return false;
+        }
 
-            return true;
-        });
+        $startedAt = now();
+        $sampledDeadlineAt = $startedAt->copy()->addSeconds(
+            (int) config('geoflow.ai_quality_sampled_fallback_seconds', 45)
+            + (int) config('geoflow.ai_quality_persistence_reserve_seconds', 10),
+        );
+        $finalDeadlineAt = $this->deadlineAt($check);
+        if ($sampledDeadlineAt->gt($finalDeadlineAt)) {
+            $sampledDeadlineAt = $finalDeadlineAt->copy();
+        }
+        ArticleAiQualitySegment::query()
+            ->where('article_ai_quality_check_id', $checkId)
+            ->whereIn('status', ['queued', 'running', 'failed'])
+            ->update([
+                'status' => 'cancelled',
+                'error_code' => 'sampled_fallback_started',
+                'error_message' => '完整质检未完成，本分段已因抽样降级而取消。',
+                'finished_at' => $startedAt,
+                'updated_at' => $startedAt,
+            ]);
+
+        $executionMeta['current_phase'] = 'sampling_queued';
+        $executionMeta['fallback'] = [
+            'trigger_code' => $errorCode,
+            'started_at' => $startedAt->toIso8601String(),
+            'algorithm_version' => ArticleAiQualitySampleBuilder::ALGORITHM_VERSION,
+        ];
+        $check->forceFill([
+            'status' => 'queued',
+            'decision' => null,
+            'score' => null,
+            'dimension_scores' => null,
+            'inspection_scope' => 'fallback_sampled',
+            'fallback_trigger_code' => $errorCode,
+            'sampled_deadline_at' => $sampledDeadlineAt,
+            'coverage_meta' => null,
+            'error_code' => null,
+            'error_message' => null,
+            'execution_meta' => $executionMeta,
+            'finished_at' => null,
+            'updated_at' => $startedAt,
+        ])->save();
+
+        if ($dispatch) {
+            DB::afterCommit(fn () => $this->dispatchCheck($checkId, registerDeadline: true));
+        }
+
+        return true;
     }
 
     /** @param array<string,mixed>|null $aiExecutionSnapshot */
@@ -1608,11 +1668,7 @@ class ArticleAiQualityInspectionService
 
         $check = ArticleAiQualityCheck::query()->with(['article', 'segments'])->findOrFail($checkId);
         $articleSnapshot = is_array($check->article_snapshot) ? $check->article_snapshot : [];
-        $currentArticleHash = hash('sha256', json_encode(
-            $this->policyResolver->articleSnapshot($check->article),
-            JSON_UNESCAPED_UNICODE,
-        ));
-        if (! hash_equals((string) $check->article_content_hash, $currentArticleHash)) {
+        if (! $this->inspectedTextUnchanged($check, $check->article)) {
             return $this->markStale($check);
         }
 
@@ -1873,7 +1929,7 @@ class ArticleAiQualityInspectionService
 
         $raw = is_array($review['result'] ?? null) ? $review['result'] : [];
         $validated = $this->resultValidator->validate($raw, $articleSnapshot, $promptFacts, $promptEvidence, $rules);
-        $validated['knowledge_coverage'] = $knowledgeCoverage;
+        $validated['knowledge_coverage'] = $this->combinedCoverage([$validated], $knowledgeCoverage);
         $completedSegmentResults = $check->segments
             ->filter(static fn (ArticleAiQualitySegment $segment): bool => (string) $segment->status === 'completed'
                 && is_array($segment->validated_result))
@@ -1885,6 +1941,7 @@ class ArticleAiQualityInspectionService
         $atomicFacts = $this->atomicFactsFromRetrievalResult($check, $evidenceResult ?? [], $articleSnapshot, $policy);
         if ((bool) ($atomicFacts['formal'] ?? false)) {
             $aggregate['issues'] = array_values(array_merge($aggregate['issues'], (array) data_get($atomicFacts, 'inspection.issues', [])));
+            $aggregate['uncertainties'] = array_values(array_merge($aggregate['uncertainties'], (array) data_get($atomicFacts, 'inspection.uncertainties', [])));
         }
         $executionMeta['atomic_facts'] = $atomicFacts;
 
@@ -1913,21 +1970,10 @@ class ArticleAiQualityInspectionService
         $coverageSafe = ! (bool) ($coverage['mandatory_overflow'] ?? true)
             && (int) ($coverage['mandatory_claims_covered'] ?? -1) === (int) ($coverage['mandatory_claims_total'] ?? 0)
             && array_values($coverage['regions_covered'] ?? []) === ['front', 'middle', 'back'];
-        $hasHighUncertainty = collect($aggregate['uncertainties'] ?? [])->contains(
-            static fn (mixed $uncertainty): bool => is_array($uncertainty)
-                && (string) ($uncertainty['materiality'] ?? '') === 'high',
-        );
-        $hasHighIssue = collect($score['issues'] ?? [])->contains(
-            static fn (mixed $issue): bool => is_array($issue)
-                && in_array((string) ($issue['severity'] ?? ''), ['critical', 'high'], true),
-        );
         $rawOutputTruncated = (int) ($aggregate['truncated_issue_count'] ?? 0) > 0;
         foreach ([
             'sample_coverage_incomplete' => ! $coverageSafe,
-            'sample_knowledge_insufficient' => $knowledgeCoverage !== 'sufficient',
-            'sample_high_uncertainty' => $hasHighUncertainty,
             'sample_output_truncated' => $rawOutputTruncated,
-            'sample_high_risk_issue' => $hasHighIssue && ($score['decision'] ?? null) !== 'blocked',
         ] as $reason => $applies) {
             if ($applies) {
                 $gateReasons[] = $reason;
@@ -1964,7 +2010,6 @@ class ArticleAiQualityInspectionService
             $completedAt,
             $score,
             $aggregate,
-            $knowledgeCoverage,
             $coverage,
             $storedRaw,
             $usage,
@@ -2005,7 +2050,7 @@ class ArticleAiQualityInspectionService
                 'score' => $score['score'],
                 'summary' => $aggregate['summary'],
                 'promotion_context' => $aggregate['promotion_context'],
-                'knowledge_coverage' => $knowledgeCoverage,
+                'knowledge_coverage' => $aggregate['knowledge_coverage'],
                 'dimension_scores' => $score['dimension_scores'],
                 'issues' => $score['issues'],
                 'uncertainties' => $score['uncertainties'],
@@ -2016,6 +2061,7 @@ class ArticleAiQualityInspectionService
                 'raw_model_output' => $storedRaw,
                 'usage_meta' => $usage,
                 'execution_meta' => array_replace($executionMeta, [
+                    'score_policy' => ['version' => ArticleAiQualityScorePolicy::VERSION, 'adjustments' => $score['score_adjustments'] ?? []],
                     'atomic_facts' => $atomicFacts,
                     'current_phase' => 'finished',
                     'output_modes' => [(string) ($review['mode'] ?? '')],
@@ -2081,11 +2127,8 @@ class ArticleAiQualityInspectionService
         }
 
         $checkId = $check instanceof ArticleAiQualityCheck ? (int) $check->id : $check;
-        $errorCode = $this->safeErrorCode($exception);
-        $retryable = $this->retryableFailure($exception, $errorCode);
-        $failureContext = $this->safeFailureContext($exception, $errorCode, $retryable);
 
-        return DB::transaction(function () use ($checkId, $errorCode, $retryable, $failureContext, $expectedScope): bool {
+        return DB::transaction(function () use ($checkId, $exception, $expectedScope): bool {
             $check = ArticleAiQualityCheck::query()->whereKey($checkId)->lockForUpdate()->first();
             if (! $check
                 || ! in_array((string) $check->status, ['queued', 'running'], true)
@@ -2093,41 +2136,110 @@ class ArticleAiQualityInspectionService
                 return false;
             }
 
-            ArticleAiQualitySegment::query()
-                ->where('article_ai_quality_check_id', $checkId)
-                ->whereIn('status', ['queued', 'running', 'failed'])
-                ->update([
-                    'status' => 'failed',
-                    'error_code' => $errorCode,
-                    'error_message' => 'AI 质检分段执行失败。',
-                    'finished_at' => now(),
-                    'updated_at' => now(),
-                ]);
-            [$executionMeta, $usageMeta] = $this->terminalTelemetry($check);
-            $executionMeta['retryable_failure'] = $retryable;
-            $executionMeta['failure'] = $failureContext;
-            $executionMeta['current_phase'] = 'finished';
-            $check->forceFill([
-                'status' => 'failed',
-                'decision' => 'error',
-                'score' => null,
-                'dimension_scores' => null,
-                'summary' => null,
-                'issues' => null,
-                'uncertainties' => null,
-                'confidence' => null,
-                'gate_reasons' => null,
-                'active_dedupe_key' => null,
-                'error_code' => $errorCode,
-                'error_message' => 'AI 质检执行失败，请稍后重试或联系管理员检查模型配置。',
-                'execution_meta' => $executionMeta,
-                'usage_meta' => $usageMeta,
-                'finished_at' => now(),
-            ])->save();
-            $this->holdUnpublishedArticleForReview((int) $check->article_id);
+            $this->failLockedCheck($check, $exception);
 
             return true;
         });
+    }
+
+    /** Both a delayed job and the sweep confirm the current deadline under the same locks. */
+    public function convergeDueCheck(int $checkId, string $phase, ?string $expectedScope = null, ?int $expectedAt = null): ?string
+    {
+        if (! in_array($phase, ['primary', 'final'], true)
+            || ! ArticleAiQualityCheck::query()->whereKey($checkId)->whereIn('status', ['queued', 'running'])->exists()) {
+            return null;
+        }
+
+        return DB::transaction(function () use ($checkId, $phase, $expectedScope, $expectedAt): ?string {
+            [$task, $check] = $this->lockDeadlineCheck($checkId);
+            if (! $check || ! in_array((string) $check->status, ['queued', 'running'], true)
+                || ($expectedScope !== null && $check->inspection_scope !== $expectedScope)
+                || ($phase === 'primary' && $check->inspection_scope !== 'full')) {
+                return null;
+            }
+
+            $finalAt = $check->inspection_scope === 'fallback_sampled' ? $this->sampledDeadlineAt($check) : $this->deadlineAt($check);
+            $dueAt = $phase === 'primary' ? $this->primaryDeadlineAt($check) : $finalAt;
+            if ($dueAt->isFuture() || ($expectedAt !== null && $dueAt->getTimestamp() !== $expectedAt)) {
+                return null;
+            }
+
+            if ($phase === 'primary' && $finalAt->isFuture()) {
+                $code = 'inspection_primary_deadline_exceeded';
+                if ($this->startLockedSampledFallback($task, $check, $code, true)) {
+                    return 'degraded';
+                }
+                if (! in_array((string) $check->status, ['queued', 'running'], true)) {
+                    return null;
+                }
+                $failure = new ArticleAiQualityRuntimeException($code, false);
+            } else {
+                $failure = new ArticleAiQualityRuntimeException($this->workerLiveness->expirationCode($check), true);
+            }
+            $this->failLockedCheck($check, $failure);
+
+            return 'expired';
+        }, 3);
+    }
+
+    private function failLockedCheck(ArticleAiQualityCheck $check, Throwable $exception): void
+    {
+        $checkId = (int) $check->id;
+        $errorCode = $this->safeErrorCode($exception);
+        $retryable = $this->retryableFailure($exception, $errorCode);
+        $failureContext = $this->safeFailureContext($exception, $errorCode, $retryable);
+
+        ArticleAiQualitySegment::query()
+            ->where('article_ai_quality_check_id', $checkId)
+            ->whereIn('status', ['queued', 'running', 'failed'])
+            ->update([
+                'status' => 'failed',
+                'error_code' => $errorCode,
+                'error_message' => 'AI 质检分段执行失败。',
+                'finished_at' => now(),
+                'updated_at' => now(),
+            ]);
+        [$executionMeta, $usageMeta] = $this->terminalTelemetry($check);
+        $executionMeta['retryable_failure'] = $retryable;
+        $executionMeta['failure'] = $failureContext;
+        $executionMeta['failure']['check_id'] = (int) $check->id;
+        $executionMeta['failure']['stage'] = (string) ($executionMeta['current_phase'] ?? 'unknown');
+        $executionMeta['failure']['model_id'] = (int) $check->ai_model_id;
+        $executionMeta['failure']['attempt'] = (int) data_get($executionMeta, 'technical_retry.attempt', 0) + 1;
+        $attempt = (int) data_get($executionMeta, 'technical_retry.attempt', 0);
+        if ($retryable && $attempt < 2 && $check->inspection_scope === 'full'
+            && ArticleAiQualityReconciliationService::isTransientFailure($errorCode)) {
+            $executionMeta['technical_retry'] = array_replace($executionMeta['technical_retry'] ?? [], [
+                'attempt' => $attempt,
+                'root_check_id' => (int) data_get($executionMeta, 'technical_retry.root_check_id', $check->id),
+                'next_at' => now()->addSeconds(max($attempt === 0 ? 60 : 300, (int) ($failureContext['retry_after_seconds'] ?? 0)))->toIso8601String(),
+            ]);
+        }
+        $executionMeta['current_phase'] = 'finished';
+        $check->forceFill([
+            'status' => 'failed',
+            'decision' => 'error',
+            'score' => null,
+            'dimension_scores' => null,
+            'summary' => null,
+            'issues' => null,
+            'uncertainties' => null,
+            'confidence' => null,
+            'gate_reasons' => null,
+            'active_dedupe_key' => null,
+            'error_code' => $errorCode,
+            'error_message' => 'AI 质检执行失败，请稍后重试或联系管理员检查模型配置。',
+            'execution_meta' => $executionMeta,
+            'usage_meta' => $usageMeta,
+            'finished_at' => now(),
+        ])->save();
+        $nextAt = data_get($executionMeta, 'technical_retry.next_at');
+        if (is_string($nextAt) && $nextAt !== '') {
+            $retryCheckId = (int) $check->id;
+            DB::afterCommit(function () use ($retryCheckId, $nextAt): void {
+                $this->scheduleTechnicalRetry($retryCheckId, $nextAt);
+            });
+        }
     }
 
     public function markRetryPending(ArticleAiQualityCheck|int $check, Throwable $exception): void
@@ -2164,28 +2276,28 @@ class ArticleAiQualityInspectionService
                 'usage_meta' => $usageMeta,
                 'finished_at' => null,
             ])->save();
-            $this->holdUnpublishedArticleForReview((int) $check->article_id);
+
         });
     }
 
     public function recoverStuckCheck(ArticleAiQualityCheck|int $check): bool
     {
         $checkId = $check instanceof ArticleAiQualityCheck ? (int) $check->id : $check;
-        $candidate = ArticleAiQualityCheck::query()->find($checkId);
-        if ($candidate
-            && in_array((string) $candidate->status, ['queued', 'running'], true)
-            && $this->remainingDeadlineSeconds($this->deadlineAt($candidate)) <= 0) {
-            return $this->markFailed(
-                $candidate,
-                new ArticleAiQualityRuntimeException($this->workerLiveness->expirationCode($candidate), true),
-            );
+        $candidate = ArticleAiQualityCheck::query()->whereIn('status', ['queued', 'running'])
+            ->find($checkId, ['id', 'inspection_scope', 'created_at', 'deadline_at', 'sampled_deadline_at']);
+        if (! $candidate) {
+            return false;
+        }
+        $deadline = $candidate->inspection_scope === 'fallback_sampled' ? $this->sampledDeadlineAt($candidate) : $this->deadlineAt($candidate);
+        if (! $deadline->isFuture()) {
+            return $this->convergeDueCheck($checkId, 'final') !== null;
         }
 
         return DB::transaction(function () use ($checkId): bool {
             $check = ArticleAiQualityCheck::query()->whereKey($checkId)->lockForUpdate()->first();
             if (! $check
-                || (string) $check->status !== 'queued'
-                || $this->remainingDeadlineSeconds($this->deadlineAt($check)) <= 0
+                || ! in_array((string) $check->status, ['queued', 'running'], true)
+                || ($check->inspection_scope === 'fallback_sampled' ? $this->sampledDeadlineAt($check) : $this->deadlineAt($check))->isPast()
                 || $check->updated_at?->isAfter(now()->subSeconds(
                     (int) config('geoflow.ai_quality_recovery_stale_seconds', 60),
                 ))) {
@@ -2397,10 +2509,7 @@ class ArticleAiQualityInspectionService
             if (in_array((string) $latest->status, ['queued', 'running'], true)
                 && (string) $latest->inspection_scope === 'full'
                 && $this->remainingDeadlineSeconds($this->primaryDeadlineAt($latest)) <= 0) {
-                $exception = new ArticleAiQualityRuntimeException('inspection_primary_deadline_exceeded', false);
-                if (! $this->tryStartSampledFallback($latest, $exception)) {
-                    $this->markFailed($latest, $exception);
-                }
+                $this->convergeDueCheck($checkId, 'primary');
             }
         }
 
@@ -2432,7 +2541,6 @@ class ArticleAiQualityInspectionService
                 'finished_at' => now(),
                 'updated_at' => now(),
             ]);
-        $this->holdUnpublishedArticleForReview((int) $check->article_id);
 
         return $this->latestCheck((int) $check->id);
     }
@@ -2584,16 +2692,6 @@ class ArticleAiQualityInspectionService
         $reasons = array_values(is_array($score['gate_reasons'] ?? null) ? $score['gate_reasons'] : []);
         $mode = (string) ($check->requested_retrieval_mode ?: AiQualityRetrievalMode::legacyDefault());
         if ($mode === AiQualityRetrievalMode::KNOWLEDGE_BROAD) {
-            $hasUnreviewedEvidence = collect($retrievalResult['evidence'] ?? [])->contains(
-                static fn (array $item): bool => ! in_array(
-                    strtolower((string) data_get($item, 'metadata.review_status', 'unreviewed')),
-                    ['reviewed', 'approved', 'verified'],
-                    true,
-                ),
-            );
-            if ($hasUnreviewedEvidence) {
-                $reasons[] = 'knowledge_governance_review_required';
-            }
             if ((string) $check->inspection_scope === 'fallback_sampled') {
                 $reasons[] = 'knowledge_broad_sampled_review_required';
             }
@@ -2604,9 +2702,6 @@ class ArticleAiQualityInspectionService
         if ($mode === AiQualityRetrievalMode::ATOMIC_FIRST) {
             if ((int) data_get($atomicFacts, 'inspection.uninspected_claim_count', 0) !== 0) {
                 $reasons[] = 'ai_quality_retrieval_claim_coverage_incomplete';
-            }
-            if ((int) data_get($atomicFacts, 'inspection.conflict_count', 0) > 0) {
-                $reasons[] = 'ai_quality_retrieval_cross_kb_conflict';
             }
         }
         $reasons = array_values(array_unique($reasons));
@@ -2663,7 +2758,7 @@ class ArticleAiQualityInspectionService
                 $results,
             ))))),
             'promotion_context' => $promotion,
-            'knowledge_coverage' => $coverage,
+            'knowledge_coverage' => $this->combinedCoverage($results, $coverage),
             'issues' => array_values(array_merge(...array_map(static fn (array $result): array => $result['issues'] ?? [], $results))),
             'uncertainties' => array_values(array_merge(...array_map(static fn (array $result): array => $result['uncertainties'] ?? [], $results))),
             'truncated_issue_count' => array_sum(array_map(
@@ -2671,6 +2766,18 @@ class ArticleAiQualityInspectionService
                 $results,
             )),
         ];
+    }
+
+    /** @param list<array<string, mixed>> $results */
+    private function combinedCoverage(array $results, string $retrievalCoverage): string
+    {
+        $ranks = ['sufficient' => 0, 'partial' => 1, 'insufficient' => 2];
+        $rank = $ranks[$retrievalCoverage] ?? 2;
+        foreach ($results as $result) {
+            $rank = max($rank, $ranks[(string) ($result['knowledge_coverage'] ?? '')] ?? 2);
+        }
+
+        return array_search($rank, $ranks, true);
     }
 
     /** @param array<string,mixed> $articleSnapshot @param array<string,mixed> $policy @return array<string,mixed> */
@@ -2784,6 +2891,7 @@ class ArticleAiQualityInspectionService
             'segment_count' => 0,
             'completed_segment_count' => 0,
             'execution_meta' => array_replace($shadowMeta, [
+                'score_policy' => ['version' => ArticleAiQualityScorePolicy::VERSION, 'adjustments' => $score['score_adjustments'] ?? []],
                 'evaluation_mode' => 'shadow',
                 'baseline_check_id' => (int) $baseline->id,
             ]),
@@ -2837,7 +2945,7 @@ class ArticleAiQualityInspectionService
     }
 
     /**
-     * Keep each model call scoped to evidence referenced by the facts it receives.
+     * Prioritize referenced evidence and retain the bounded, filtered context for model assessment.
      *
      * @param  list<array<string, mixed>>  $evidence
      * @param  list<array<string, mixed>>  $facts
@@ -2855,14 +2963,31 @@ class ArticleAiQualityInspectionService
             }
         }
 
-        if ($references === []) {
-            return [];
-        }
-
-        return array_values(array_filter(
-            $evidence,
+        $referenced = array_values(array_filter($evidence,
             static fn (array $item): bool => isset($references[(string) ($item['id'] ?? '')]),
         ));
+        $context = array_values(array_filter($evidence,
+            static fn (array $item): bool => ! isset($references[(string) ($item['id'] ?? '')]),
+        ));
+
+        // Preserve exact referenced sources; supplementary context shares the retrieval budget.
+        $remainingItems = max(0, (int) config('geoflow.ai_quality_max_evidence', 12) - count($referenced));
+        $remainingCharacters = max(0, (int) config('geoflow.ai_quality_max_evidence_characters', 6000)
+            - array_sum(array_map(static fn (array $item): int => mb_strlen((string) ($item['content'] ?? ''), 'UTF-8'), $referenced)));
+        foreach ($context as $item) {
+            $characters = mb_strlen((string) ($item['content'] ?? ''), 'UTF-8');
+            if ($remainingItems <= 0 || $remainingCharacters <= 0) {
+                break;
+            }
+            if ($characters > $remainingCharacters) {
+                continue;
+            }
+            $referenced[] = $item;
+            $remainingItems--;
+            $remainingCharacters -= $characters;
+        }
+
+        return $referenced;
     }
 
     /**
@@ -2988,17 +3113,12 @@ class ArticleAiQualityInspectionService
             }
 
             if ($check->decision !== 'passed') {
-                $this->holdUnpublishedArticleForReview((int) $check->article_id);
+
                 $this->updateWorkflowApply($checkId, 'succeeded');
 
                 return;
             }
 
-            $manualReviewRequired = (bool) data_get(
-                $check->execution_meta,
-                'policy_snapshot.manual_review_required',
-                true,
-            );
             $sampledAutoReleaseAuthorized = (string) $check->inspection_scope !== 'fallback_sampled'
                 || (
                     (bool) data_get($check->execution_meta, 'policy_snapshot.timeout_sampling_enabled', false)
@@ -3011,48 +3131,36 @@ class ArticleAiQualityInspectionService
                     && $this->versionPolicy->sampledAutoReleaseEnabled()
                     && (bool) data_get($check->coverage_meta, 'safe_for_auto_release', false)
                 );
-            if (! ($check->task instanceof Task)
-                || $manualReviewRequired
-                || (bool) $check->task->need_review
-                || ! $sampledAutoReleaseAuthorized
+            if (! $sampledAutoReleaseAuthorized
                 || $check->article->review_status === 'rejected') {
                 $this->updateWorkflowApply($checkId, 'succeeded');
 
                 return;
             }
 
-            $requestedWorkflowState = is_array($check->execution_meta['requested_workflow_state'] ?? null)
-                ? $check->execution_meta['requested_workflow_state']
-                : null;
-            $targetState = $requestedWorkflowState !== null
-                && in_array((string) ($requestedWorkflowState['status'] ?? ''), ['published', 'private'], true)
-                ? $requestedWorkflowState
-                : ['status' => 'draft', 'review_status' => 'approved', 'published_at' => null];
-            $this->applyPassedWorkflowUnderRolloutFence($checkId, $targetState);
+            $this->applyPassedWorkflowUnderRolloutFence($checkId);
         } catch (Throwable $exception) {
             $this->failWorkflowApplyAttempt($checkId);
             report($exception);
         }
     }
 
-    /** @param array{status:string,review_status:string,published_at:mixed} $targetState */
-    private function applyPassedWorkflowUnderRolloutFence(int $checkId, array $targetState): bool
+    private function applyPassedWorkflowUnderRolloutFence(int $checkId): bool
     {
         $checkInfo = ArticleAiQualityCheck::query()->whereKey($checkId)->first(['article_id', 'task_id']);
         if (! $checkInfo) {
             return false;
         }
 
-        return DB::transaction(function () use ($checkId, $checkInfo, $targetState): bool {
+        $delivery = null;
+        $applied = DB::transaction(function () use ($checkId, $checkInfo, &$delivery): bool {
             $rollout = ArticleAiQualityRollout::query()->whereKey(1)->lockForUpdate()->first();
             $committedEpoch = max(1, (int) ($rollout?->epoch ?? 1));
-            $article = Article::query()->whereKey((int) $checkInfo->article_id)->lockForUpdate()->first();
+            $article = $this->lockWorkflowArticle((int) $checkInfo->article_id);
             if (! $article) {
                 return false;
             }
-            $task = $checkInfo->task_id
-                ? Task::withTrashed()->whereKey((int) $checkInfo->task_id)->lockForUpdate()->first()
-                : null;
+            $task = $article->task;
             if ($task instanceof Task && ! $task->trashed()) {
                 $task->load(['qualityPrompt', 'qualityModel', 'aiModel', 'knowledgeBases']);
                 $article->setRelation('task', $task);
@@ -3068,12 +3176,45 @@ class ArticleAiQualityInspectionService
                 $check->setRelation('task', $task);
             }
 
-            $this->rolloutPolicy->forget();
-            $manualReviewRequired = (bool) data_get(
-                $check->execution_meta,
-                'policy_snapshot.manual_review_required',
-                true,
+            $eligibility = app(ArticlePublicationEligibilityService::class);
+            $fence = data_get($check->execution_meta, 'workflow_fence');
+            $retryDelivery = (bool) data_get($check->execution_meta, 'publication_committed')
+                && $article->publication_intent === 'none' && in_array($article->status, ['published', 'private'], true)
+                && is_array($fence)
+                && (int) ($fence['workflow_version'] ?? 0) === (int) $article->workflow_version
+                && (int) ($fence['task_id'] ?? 0) === (int) $article->task_id
+                && (int) ($fence['automation_version'] ?? 0) === (int) ($task?->automation_version ?? 0)
+                && (($fence['origin'] ?? '') === 'manual' || ! $task || ($task->status === 'active' && $task->schedule_enabled));
+            if (! $retryDelivery && ! $eligibility->fenceAllows($article, $fence)) {
+                $this->setWorkflowApplyStatus($check, 'superseded', 'workflow_intent_changed');
+
+                return true;
+            }
+
+            $requestedWorkflowState = is_array($check->execution_meta['requested_workflow_state'] ?? null)
+                ? $check->execution_meta['requested_workflow_state']
+                : null;
+            $targetState = $requestedWorkflowState !== null
+                && in_array((string) ($requestedWorkflowState['status'] ?? ''), ['published', 'private'], true)
+                ? $requestedWorkflowState
+                : ['status' => $article->status, 'review_status' => $eligibility->reviewStatus($article), 'published_at' => $article->published_at];
+            if ($article->publication_intent === 'immediate' && ($fence['origin'] ?? '') === 'manual'
+                && ($requestedWorkflowState['status'] ?? null) !== 'private') {
+                $targetState = ['status' => 'published', 'published_at' => null];
+            }
+            $targetState['review_status'] = $eligibility->reviewStatus($article);
+            if ($targetState['status'] === 'published' && $article->publication_intent !== 'immediate' && ! $retryDelivery) {
+                $this->setWorkflowApplyStatus($check, 'superseded', 'workflow_intent_changed');
+
+                return true;
+            }
+            $distributionRequested = (string) $targetState['status'] === 'published';
+            $targetState = ArticleWorkflow::normalizeForPublishScope(
+                $targetState,
+                $task?->publish_scope,
             );
+
+            $this->rolloutPolicy->forget();
             $sampledAutoReleaseAuthorized = (string) $check->inspection_scope !== 'fallback_sampled'
                 || (
                     (bool) data_get($check->execution_meta, 'policy_snapshot.timeout_sampling_enabled', false)
@@ -3081,10 +3222,7 @@ class ArticleAiQualityInspectionService
                     && $this->versionPolicy->sampledAutoReleaseEnabled()
                     && (bool) data_get($check->coverage_meta, 'safe_for_auto_release', false)
                 );
-            if (! $task instanceof Task
-                || $task->trashed()
-                || $manualReviewRequired
-                || (bool) $task->need_review
+            if (($distributionRequested && $eligibility->manualReviewRequired($article) && ! $eligibility->hasCurrentApproval($article))
                 || ! $sampledAutoReleaseAuthorized
                 || (string) $article->review_status === 'rejected') {
                 $this->setWorkflowApplyStatus($check, 'succeeded');
@@ -3096,14 +3234,8 @@ class ArticleAiQualityInspectionService
             try {
                 $policy = $this->currentPolicyForCompletedCheck($check, $article);
                 $this->policyResolver->assertExecutable($policy);
-                $currentFingerprint = $this->currentFingerprint(
-                    $article,
-                    $policy,
-                    $this->rules(),
-                    $this->versionPolicy->selection((int) $article->id),
-                );
                 $basisIsCurrent = $basisIsCurrent
-                    && hash_equals((string) $check->input_fingerprint, $currentFingerprint)
+                    && $this->checkFingerprintMatches($check, $article, $policy)
                     && $this->retrievalBasisMatches($check, $policy, $this->rules());
             } catch (Throwable $exception) {
                 $basisIsCurrent = false;
@@ -3131,8 +3263,8 @@ class ArticleAiQualityInspectionService
 
             $targetAlreadyApplied = (string) $article->status === (string) $targetState['status']
                 && (string) $article->review_status === (string) $targetState['review_status'];
-            if (! $targetAlreadyApplied) {
-                if ((string) $article->status !== 'draft') {
+            if (! $targetAlreadyApplied || ($distributionRequested && ! $retryDelivery)) {
+                if (! in_array((string) $article->status, ['draft', 'private'], true)) {
                     $this->setWorkflowApplyStatus($check, 'succeeded');
 
                     return true;
@@ -3143,16 +3275,22 @@ class ArticleAiQualityInspectionService
                     'ai_quality_passed',
                     null,
                     null,
-                    false,
+                    true,
                 );
             }
-            if ((string) $article->status === 'published') {
-                app(DistributionOrchestrator::class)->enqueueForArticle($article, throwOnFailure: true);
+            if ($distributionRequested) {
+                $article->update(['publication_intent' => 'none']);
+                $meta = (array) $check->execution_meta;
+                $meta['publication_committed'] = true;
+                $check->update(['execution_meta' => $meta]);
+                app(ArticlePublicationDeliveryService::class)->request($article, $fence);
             }
             $this->setWorkflowApplyStatus($check, 'succeeded');
 
             return true;
         }, 3);
+
+        return $applied;
     }
 
     private function setWorkflowApplyStatus(
@@ -3192,13 +3330,7 @@ class ArticleAiQualityInspectionService
             $basisChanged = ! (bool) ($policy['required'] ?? false);
             if (! $basisChanged) {
                 $this->policyResolver->assertExecutable($policy);
-                $currentFingerprint = $this->currentFingerprint(
-                    $article,
-                    $policy,
-                    $this->rules(),
-                    $this->versionPolicy->selection((int) $article->id),
-                );
-                $basisChanged = ! hash_equals((string) $check->input_fingerprint, $currentFingerprint)
+                $basisChanged = ! $this->checkFingerprintMatches($check, $article, $policy)
                     || ! $this->retrievalBasisMatches($check, $policy, $this->rules());
             }
         } catch (Throwable $exception) {
@@ -3260,7 +3392,9 @@ class ArticleAiQualityInspectionService
         ArticleAiQualityCheck $check,
         Article $article,
     ): array {
-        $policy = $this->policyResolver->resolve($article);
+        $policy = data_get($check->execution_meta, 'manual_requests') && ! $article->task?->ai_quality_enabled
+            ? $this->policyResolver->resolveForManualInspection($article)
+            : $this->policyResolver->resolve($article);
         $executionMeta = is_array($check->execution_meta) ? $check->execution_meta : [];
         [$aiExecutionSnapshot, $invalidExecutionSnapshot] = $this->qualityExecutionSnapshotForCheck($executionMeta);
         if ($invalidExecutionSnapshot) {
@@ -3279,6 +3413,20 @@ class ArticleAiQualityInspectionService
             $this->policyResolver->forExecutionAdmin($policy, $executionAdmin),
             $aiExecutionSnapshot,
         );
+    }
+
+    private function holdUnpublishedArticleForReview(int $articleId): void
+    {
+        Article::query()
+            ->whereKey($articleId)
+            ->where('status', 'draft')
+            ->where('review_status', '!=', 'rejected')
+            ->update([
+                'status' => 'draft',
+                'review_status' => 'pending',
+                'published_at' => null,
+                'updated_at' => now(),
+            ]);
     }
 
     public function retryCompletedWorkflow(ArticleAiQualityCheck|int $check): bool
@@ -3431,21 +3579,67 @@ class ArticleAiQualityInspectionService
         ];
     }
 
-    private function holdUnpublishedArticleForReview(int $articleId): void
+    private function lockWorkflowArticle(int $articleId): ?Article
     {
-        Article::query()
-            ->whereKey($articleId)
-            ->where('status', 'draft')
-            ->where('review_status', '!=', 'rejected')
-            ->update([
-                'status' => 'draft',
-                'review_status' => 'pending',
-                'published_at' => null,
-                'updated_at' => now(),
-            ]);
+        $taskId = (int) Article::query()->whereKey($articleId)->value('task_id');
+        $task = $taskId > 0 ? Task::withTrashed()->whereKey($taskId)->lockForUpdate()->first() : null;
+        $article = Article::query()->whereKey($articleId)->lockForUpdate()->first();
+        if ($article && (int) $article->task_id !== $taskId) {
+            throw new RuntimeException('workflow_version_conflict');
+        }
+        if ($article) {
+            $article->setRelation('task', $task && ! $task->trashed() ? $task : null);
+        }
+
+        return $article;
     }
 
-    private function dispatchCheck(int $checkId, int $delaySeconds = 0): void
+    public function scheduleDeadlineConvergence(int $checkId): void
+    {
+        try {
+            $check = ArticleAiQualityCheck::query()->find($checkId, [
+                'id', 'status', 'inspection_scope', 'created_at', 'primary_deadline_at', 'sampled_deadline_at', 'deadline_at',
+            ]);
+            if (! $check || ! in_array((string) $check->status, ['queued', 'running'], true)) {
+                return;
+            }
+
+            $scope = (string) $check->inspection_scope;
+            $finalAt = $scope === 'fallback_sampled' ? $this->sampledDeadlineAt($check) : $this->deadlineAt($check);
+            $primaryAt = $this->primaryDeadlineAt($check);
+            if ($scope === 'full' && $primaryAt->lt($finalAt)) {
+                $this->dispatchDeadline($checkId, 'primary', $scope, $primaryAt);
+            }
+            $this->dispatchDeadline($checkId, 'final', $scope, $finalAt);
+        } catch (Throwable $exception) {
+            report($exception);
+        }
+    }
+
+    private function dispatchDeadline(int $checkId, string $phase, string $scope, CarbonInterface $dueAt): void
+    {
+        ConvergeArticleAiQualityDeadlineJob::dispatch($checkId, $phase, $scope, $dueAt->getTimestamp())
+            ->delay($this->delayUntil($dueAt));
+    }
+
+    public function scheduleTechnicalRetry(int $checkId, string $nextAt): void
+    {
+        try {
+            RetryArticleAiQualityCheckJob::dispatch($checkId)->delay($this->delayUntil(Date::parse($nextAt)));
+        } catch (Throwable $exception) {
+            report($exception);
+        }
+    }
+
+    /**
+     * 截止时间已过时立即投递，否则等到该时间。
+     */
+    private function delayUntil(\DateTimeInterface $moment): \DateTimeInterface
+    {
+        return $moment > now() ? $moment : now();
+    }
+
+    private function dispatchCheck(int $checkId, int $delaySeconds = 0, bool $registerDeadline = false): void
     {
         try {
             $check = ArticleAiQualityCheck::query()->find($checkId, ['execution_meta', 'inspection_scope']);
@@ -3472,6 +3666,10 @@ class ArticleAiQualityInspectionService
             );
 
             throw $exception;
+        }
+
+        if ($registerDeadline) {
+            $this->scheduleDeadlineConvergence($checkId);
         }
     }
 
@@ -4013,6 +4211,11 @@ class ArticleAiQualityInspectionService
         $failure = [
             'code' => $errorCode,
             'retryable' => $retryable,
+            'exception_class' => $exception::class,
+            'source' => str_starts_with($exception->getFile(), base_path().DIRECTORY_SEPARATOR)
+                ? substr($exception->getFile(), strlen(base_path()) + 1).':'.$exception->getLine()
+                : null,
+            'retry_after_seconds' => $exception instanceof ArticleAiQualityRuntimeException ? $exception->retryAfterSeconds() : null,
             'http_status' => is_int($httpStatus) && $httpStatus >= 100 && $httpStatus <= 599
                 ? $httpStatus
                 : null,

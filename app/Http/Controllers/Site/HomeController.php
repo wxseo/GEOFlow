@@ -5,11 +5,17 @@ namespace App\Http\Controllers\Site;
 use App\Http\Controllers\Controller;
 use App\Models\Article;
 use App\Models\Category;
+use App\Models\CitySubsite;
+use App\Models\CitySubsiteArticle;
 use App\Models\LeadForm;
+use App\Services\CitySubsites\CityTemplateVariableRenderer;
 use App\Services\Site\SiteScopedArticleQuery;
 use App\Services\Site\SiteUrlGenerator;
+use App\Services\Topics\TopicReadModel;
+use App\Services\Topics\TopicSiteSettings;
 use App\Support\Site\ArticleHtmlPresenter;
 use App\Support\Site\CurrentSite;
+use App\Support\Site\FriendLinkSettings;
 use App\Support\Site\HomepageModuleBuilder;
 use App\Support\Site\SiteSettingsBag;
 use App\Support\Site\SiteThemeViewResolver;
@@ -27,6 +33,7 @@ class HomeController extends Controller
         private readonly SiteScopedArticleQuery $siteArticles,
         private readonly SiteUrlGenerator $urls,
         private readonly CurrentSite $currentSite,
+        private readonly FriendLinkSettings $friendLinkSettings,
     ) {}
 
     public function index(Request $request): View
@@ -44,6 +51,7 @@ class HomeController extends Controller
         $siteDescription = (string) ($map['site_description'] ?? config('geoflow.site_description', ''));
         $siteKeywords = (string) ($map['site_keywords'] ?? config('geoflow.site_keywords', ''));
         $homepageCarouselSlides = $this->parseHomepageCarouselSlides((string) ($map['home_carousel_slides'] ?? '[]'));
+        $homeTopics = $search === '' && $categoryId === 0 && $page === 1 ? app(TopicReadModel::class)->home(app(TopicSiteSettings::class)->currentKey()) : collect();
         $homepageModules = HomepageModuleBuilder::fromRaw((string) ($map['homepage_modules'] ?? '[]'));
         $homepageStyle = HomepageModuleBuilder::styleFromRaw((string) ($map['homepage_style'] ?? '{}'));
         $leadForms = Schema::hasTable('lead_forms')
@@ -85,6 +93,23 @@ class HomeController extends Controller
             ->paginate($perPage)
             ->withQueryString();
 
+        if ($this->currentSite->isResolved() && $this->currentSite->isCitySubsite()) {
+            $subsiteId = (int) $this->currentSite->citySubsiteId();
+            $articleIds = $articles->getCollection()->pluck('id')->all();
+            if ($articleIds !== []) {
+                $overrides = CitySubsiteArticle::query()
+                    ->where('city_subsite_id', $subsiteId)
+                    ->whereIn('article_id', $articleIds)
+                    ->get()
+                    ->keyBy('article_id');
+                foreach ($articles->getCollection() as $row) {
+                    if ($row instanceof Article && isset($overrides[$row->id])) {
+                        $overrides[$row->id]->applyOverridesToArticle($row);
+                    }
+                }
+            }
+        }
+
         $featuredArticles = collect();
         $hotArticles = collect();
         if ($search === '' && ! $category && $page === 1) {
@@ -123,6 +148,20 @@ class HomeController extends Controller
         $pageTitle = $search !== '' || $category instanceof Category
             ? $viewTitle.' - '.$siteTitle
             : ($siteSubtitle !== '' ? $siteSubtitle.' - '.$siteTitle : $siteTitle);
+        if ($search === '' && ! $category && $this->currentSite->isResolved() && $this->currentSite->isCitySubsite()) {
+            $citySubsite = $this->currentSite->citySubsite();
+            if ($citySubsite instanceof CitySubsite && ! empty($map['city_seo_home_title_template'])) {
+                $renderer = app(CityTemplateVariableRenderer::class);
+                $primaryName = (string) (SiteSettingsBag::primaryAll()['site_name'] ?? config('geoflow.site_name', config('app.name')));
+                $pageTitle = $renderer->renderTitle(
+                    (string) $map['city_seo_home_title_template'],
+                    $renderer->variables($citySubsite, [
+                        'site_name' => $primaryName,
+                        'site_subtitle' => $siteSubtitle,
+                    ]),
+                ) ?: $pageTitle;
+            }
+        }
 
         $pageDescription = $siteDescription;
         if ($search !== '') {
@@ -174,10 +213,13 @@ class HomeController extends Controller
             'siteDescription' => $siteDescription,
             'siteKeywords' => $siteKeywords,
             'homepageCarouselSlides' => $homepageCarouselSlides,
+            'homeTopics' => $homeTopics,
             'homepageModules' => $homepageModules,
             'homepageStyle' => $homepageStyle,
             'leadForms' => $leadForms,
             'showHomepageModules' => $showHomepageModules,
+            'friendLinks' => $showHomepageModules && $this->currentSite->isResolved() && $this->currentSite->isPrimary()
+                ? $this->friendLinkSettings->visibleLinks() : [],
             'viewTitle' => $viewTitle,
             'pageTitle' => $pageTitle,
             'pageDescription' => $pageDescription,

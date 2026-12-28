@@ -103,6 +103,7 @@ return array_replace_recursive($base, [
         'system_settings' => 'Настройки системы',
         'admin_management' => 'Управление пользователями',
         'activity_logs' => 'Журнал действий',
+        'link_pool' => 'Кампании внутренних ссылок',
     ],
     'ai_models' => [
         'section_my_models' => 'Моя конфигурация ИИ',
@@ -253,8 +254,7 @@ return array_replace_recursive($base, [
         'first_login_dismiss' => 'Закрыть подсказку первого развертывания',
         'back_home' => 'На главную',
         'error' => [
-            'invalid_credentials' => 'Неверное имя пользователя или пароль, либо аккаунт отключен',
-            'account_locked' => 'Аккаунт заблокирован. Свяжитесь с администратором.',
+            'invalid_credentials' => 'Неверное имя пользователя или пароль, либо аккаунт отключен или заблокирован',
         ],
     ],
     'ai_workspace' => [
@@ -271,7 +271,9 @@ return array_replace_recursive($base, [
         'connection_retry' => 'Повторить',
         'connection_rate_limited' => 'Слишком много проверок. Повторите попытку чуть позже.',
         'connection_settings' => 'Настройки модели',
+        'connection_runtime_settings' => 'Настройки рабочего пространства',
         'connection_runtime_disabled' => 'Чат с ИИ отключён. Обратитесь к системному администратору.',
+        'connection_runtime_disabled_admin' => 'Чат с ИИ отключён. Включите его в настройках рабочего пространства.',
         'connection_no_model' => 'Добавьте или включите модель для диалога.',
         'connection_shared_model' => 'Попросите владельца общей модели проверить соединение.',
         'connection_needs_check' => 'Перед началом разговора проверьте соединение с :model.',

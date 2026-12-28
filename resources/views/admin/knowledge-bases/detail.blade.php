@@ -259,6 +259,8 @@
                             <option value="markdown" @selected(old('file_type', (string) ($knowledgeBase->file_type ?? 'markdown')) === 'markdown')>{{ __('admin.status.markdown') }}</option>
                             <option value="word" @selected(old('file_type', (string) ($knowledgeBase->file_type ?? 'markdown')) === 'word')>{{ __('admin.status.word_document') }}</option>
                             <option value="text" @selected(old('file_type', (string) ($knowledgeBase->file_type ?? 'markdown')) === 'text')>{{ __('admin.status.text') }}</option>
+                            <option value="pdf" @selected(old('file_type', (string) ($knowledgeBase->file_type ?? 'markdown')) === 'pdf')>{{ __('admin.status.pdf_document') }}</option>
+                            <option value="presentation" @selected(old('file_type', (string) ($knowledgeBase->file_type ?? 'markdown')) === 'presentation')>{{ __('admin.status.presentation') }}</option>
                         </select>
                     </div>
                 </div>
@@ -409,7 +411,7 @@
 
                                     @if ($canEditSystemKnowledge)
                                         <details class="rounded-lg border border-gray-200 bg-gray-50">
-                                            <summary class="cursor-pointer px-3 py-2 text-xs font-semibold text-gray-700">{{ __('admin.knowledge_detail.media_manage') }}</summary>
+                                            <summary class="gf-disclosure cursor-pointer px-3 py-2 text-xs font-semibold text-gray-700">{{ __('admin.knowledge_detail.media_manage') }}</summary>
                                             <form method="POST" action="{{ route('admin.knowledge-bases.media.update', ['knowledgeBaseId' => (int) $knowledgeBase->id, 'mediaAsset' => (int) $mediaAsset->id]) }}" class="space-y-3 border-t border-gray-200 bg-white p-3">
                                                 @csrf
                                                 @method('PUT')

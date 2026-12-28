@@ -3,6 +3,9 @@
 namespace Tests\Feature;
 
 use App\Events\Admin\TasksOverviewUpdated;
+use App\Models\Article;
+use App\Models\Author;
+use App\Models\Category;
 use App\Models\Task;
 use App\Models\TaskRun;
 use App\Services\GeoFlow\TaskMonitoringQueryService;
@@ -50,15 +53,7 @@ class TaskMonitoringMemoryBoundTest extends TestCase
 
     public function test_worker_overview_marks_old_heartbeats_as_stale_and_exposes_memory(): void
     {
-        if (! Schema::hasTable('worker_heartbeats')) {
-            Schema::create('worker_heartbeats', function (Blueprint $table): void {
-                $table->string('worker_id')->primary();
-                $table->string('status', 20);
-                $table->timestamp('last_seen_at')->nullable();
-                $table->text('meta')->nullable();
-                $table->timestamps();
-            });
-        }
+        $this->ensureWorkerHeartbeatTable();
 
         DB::table('worker_heartbeats')->insert([
             'worker_id' => 'worker-stale',
@@ -83,6 +78,29 @@ class TaskMonitoringMemoryBoundTest extends TestCase
         $this->assertSame(112.25, $worker['peak_memory_mb']);
     }
 
+    public function test_worker_generating_a_long_article_is_not_reported_as_stale(): void
+    {
+        $this->ensureWorkerHeartbeatTable();
+        $task = Task::query()->create(['name' => 'Long generation', 'status' => 'active', 'schedule_enabled' => 1]);
+        $run = TaskRun::query()->create(['task_id' => $task->id, 'status' => 'running', 'started_at' => now()->subMinutes(5), 'meta' => []]);
+        DB::table('worker_heartbeats')->insert([
+            'worker_id' => 'worker-generating',
+            'status' => 'running',
+            'last_seen_at' => now()->subMinutes(5),
+            'meta' => json_encode(['task_run_id' => $run->id]),
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+
+        $worker = app(TaskMonitoringQueryService::class)->buildAdminOverview()['worker_overview'][0];
+        $this->assertFalse($worker['is_stale']);
+
+        // 超过 Job 的恢复阈值后仍没有心跳，才视为失联。
+        DB::table('worker_heartbeats')->update(['last_seen_at' => now()->subMinutes(13)]);
+        $worker = app(TaskMonitoringQueryService::class)->buildAdminOverview()['worker_overview'][0];
+        $this->assertTrue($worker['is_stale']);
+    }
+
     public function test_admin_overview_and_snapshot_keep_task_hydration_bounded(): void
     {
         foreach (range(1, 130) as $index) {
@@ -104,6 +122,39 @@ class TaskMonitoringMemoryBoundTest extends TestCase
         $this->assertSame(130, $overview['task_summary']['total_tasks']);
         $this->assertSame(65, $overview['task_summary']['enabled_tasks']);
         $this->assertCount(100, $snapshot);
+    }
+
+    public function test_polling_skips_article_diagnostics_while_detail_counts_every_article(): void
+    {
+        $category = Category::query()->create(['name' => 'Backlog', 'slug' => 'backlog']);
+        $author = Author::query()->create(['name' => 'Author']);
+        $tasks = [];
+        foreach (range(1, 50) as $index) {
+            $task = Task::query()->create(['name' => 'Backlog '.$index, 'status' => 'paused', 'need_review' => 0]);
+            $tasks[] = $task;
+            $rows = [];
+            foreach (range(1, 20) as $number) {
+                $rows[] = ['task_id' => $task->id, 'title' => 'Article', 'slug' => "backlog-$index-$number", 'content' => 'Text',
+                    'category_id' => $category->id, 'author_id' => $author->id, 'status' => 'draft', 'review_status' => 'auto_approved',
+                    'publication_intent' => 'hold', 'created_at' => now(), 'updated_at' => now()];
+            }
+            DB::table('articles')->insert($rows);
+        }
+        $retrieved = 0;
+        Event::listen('eloquent.retrieved: '.Article::class, function () use (&$retrieved): void {
+            $retrieved++;
+        });
+        $service = app(TaskMonitoringQueryService::class);
+        $overview = $service->buildAdminOverview();
+        $service->buildTaskSnapshot();
+        $this->assertSame(0, $retrieved);
+        $this->assertFalse($overview['tasks'][0]['task_progress']['diagnostics_loaded']);
+        $this->assertArrayNotHasKey('ready_articles', $overview['tasks'][0]['task_progress']);
+        $detail = $service->getTaskMonitoringDetail($tasks[0]->id);
+        $this->assertTrue($detail['task_progress']['diagnostics_loaded']);
+        $this->assertSame(20, $detail['task_progress']['workflow']['states']['held']);
+        $this->assertSame(20, $detail['task_progress']['workflow']['blocking_reasons']['manual_hold']);
+        $this->assertSame(20, $retrieved);
     }
 
     public function test_realtime_event_contains_only_a_lightweight_refresh_signal(): void
@@ -137,5 +188,18 @@ class TaskMonitoringMemoryBoundTest extends TestCase
             205,
             Task::query()->whereNotNull('next_run_at')->count()
         );
+    }
+
+    private function ensureWorkerHeartbeatTable(): void
+    {
+        if (! Schema::hasTable('worker_heartbeats')) {
+            Schema::create('worker_heartbeats', function (Blueprint $table): void {
+                $table->string('worker_id')->primary();
+                $table->string('status', 20);
+                $table->timestamp('last_seen_at')->nullable();
+                $table->text('meta')->nullable();
+                $table->timestamps();
+            });
+        }
     }
 }

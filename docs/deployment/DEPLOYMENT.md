@@ -19,12 +19,13 @@
 
 - `web`: `nginx`
 - `app`: `php-fpm`
-- `queue`: 文章生成、分发、主题复刻与默认任务
+- `queue`: 到期发布、分发与默认任务；未启动 `generation-queue` 时兼做文章生成
+- `generation-queue`: 文章、标题、专题生成与主题复刻，副本数由 `GEOFLOW_TASK_GENERATION_CONCURRENCY` 决定
 - `knowledge-queue`: 知识库解析与向量化任务
 - `scheduler`: `php artisan schedule:work`
 - `reverb`: `php artisan reverb:start`
 - `postgres`: PostgreSQL 16 + pgvector
-- `redis`: Redis 7
+- `redis`: Redis 8，启用 AOF 并挂载实例独立的数据目录
 
 这套方案与当前开发用 `docker-compose.yml` 分离：
 
@@ -92,6 +93,8 @@ REVERB_ALLOWED_ORIGINS=your-domain.com
 - `SESSION_SECURE_COOKIE` 必须与访问协议一致：HTTPS 使用 `true`，直接通过 `http://IP:端口` 访问使用 `false`，否则浏览器不会回传登录 Cookie。
 - `TRUSTED_PROXIES` 在直连部署中留空；反向代理、CDN、负载均衡或一级目录部署填写实际代理 IP/CIDR。避免使用 `*`，否则直连客户端可伪造转发地址并绕过按 IP 的登录限流。
 - 如果部署在任意一级目录下，例如外部访问路径是 `/wiki`、`/docs`、`/site`，不要把目录写进 `ADMIN_BASE_PATH`；应由反向代理透传 `X-Forwarded-Prefix`，后台路径仍保持 `ADMIN_BASE_PATH=geo_admin`。
+- 使用仓库根目录 `docker-compose.yml` 作为内层网关时，还需在 `.env` 中设置固定前缀，例如 `GEOFLOW_FORWARDED_PREFIX=/wiki`。内层 Nginx 会用该值覆盖请求头，避免客户端伪造公开路径。此前仅依赖外层代理传入 `X-Forwarded-Prefix` 的实例，升级后应先补充此变量，再重建 `web` 容器。
+- 使用城市分站时，把泛域名写入 `GEOFLOW_NGINX_CITY_SUBSITE_WILDCARDS`，例如 `*.city.your-domain.com`，再执行 `$COMPOSE_PROD up -d web`。未设置时，内层 Nginx 会直接断开分站域名的请求。
 - `AUTO_MIGRATE=true` 由生产 `init` 服务执行迁移；常驻服务不接收 `.env.prod` 作为容器环境变量，重启时不会重复初始化。
 - `AUTO_INSTALL_ONCE=true` 由生产 `init` 服务在迁移后运行 `php artisan geoflow:install`；该命令只在空库首次安装时执行安装填充，旧库只补初始化标记。
 - 生产镜像不会在启动时执行 `composer install`
@@ -106,13 +109,16 @@ REVERB_ALLOWED_ORIGINS=your-domain.com
 export COMPOSE_PROD='docker compose --env-file .env.prod -f docker-compose.prod.yml'
 ```
 
+已有实例首次采用 `REDIS_DATA_DIR` 挂载时，先完成 [3.2 节的数据迁移](#32-首次启用-redis-持久化目录)，再执行启动或升级命令。空宿主机目录会遮住旧容器的 `/data`。
+
 首次部署建议按以下顺序：
 
 ```bash
 $COMPOSE_PROD build
 $COMPOSE_PROD up -d postgres redis
 $COMPOSE_PROD up -d init
-$COMPOSE_PROD up -d --remove-orphans app web queue ai-quality-queue ai-quality-backfill-queue ai-optimization-queue knowledge-queue scheduler reverb
+$COMPOSE_PROD up -d --wait ai-quality-deadlines-queue
+$COMPOSE_PROD up -d --remove-orphans app web queue ai-quality-queue ai-quality-backfill-queue ai-quality-deadlines-queue ai-optimization-queue knowledge-queue scheduler reverb generation-queue
 ```
 
 `init` 服务会把 `GEOFLOW_SECURITY_FRESH_INSTALL_CONFIRMED=true` 仅注入该一次性容器。迁移只在单一 fresh migration batch 且业务表为空时接受此标志；已有部署仍需下一节的 drain confirmation。
@@ -126,6 +132,13 @@ $COMPOSE_PROD up -d --remove-orphans app web queue ai-quality-queue ai-quality-b
 ```bash
 # 1. 先进入维护模式，再停止入口和所有旧版常驻进程。
 $COMPOSE_PROD exec app php artisan down
+# 旧版本可能没有后两项服务，先确认存在再停止，避免整条命令因未知服务而失败。
+if $COMPOSE_PROD config --services | grep -qx ai-quality-deadlines-queue; then
+  $COMPOSE_PROD stop ai-quality-deadlines-queue
+fi
+if $COMPOSE_PROD config --services | grep -qx generation-queue; then
+  $COMPOSE_PROD stop generation-queue
+fi
 $COMPOSE_PROD stop web queue ai-quality-queue ai-quality-backfill-queue ai-optimization-queue knowledge-queue scheduler reverb
 docker stop --time 900 geoflow-system-update-queue-prod 2>/dev/null || true
 
@@ -137,7 +150,7 @@ $COMPOSE_PROD stop app
 # GEOFLOW_SECURITY_UPGRADE_DRAIN_CONFIRMED=true
 # GEOFLOW_MANAGED_IMAGE_DELETION_ENABLED=false
 
-# 4. 构建新镜像，并由一次性 init 服务执行新版本迁移。
+# 4. 首次新增 Redis 挂载时，先完成 3.2 节的数据迁移；再构建镜像并执行应用迁移。
 $COMPOSE_PROD build
 $COMPOSE_PROD up -d postgres redis
 $COMPOSE_PROD up init
@@ -150,7 +163,8 @@ $COMPOSE_PROD run --rm app php artisan geoflow:backfill-ai-quality-retrieval --d
 
 # 6. 最后一次 dry-run 的 tasks、tasks_deferred、checks、checks_staled、sources、knowledge_bases、
 # readiness_projections、atomic_fact_counts 必须全部为 0，再启动全部新版本进程。
-$COMPOSE_PROD up -d --remove-orphans app web queue ai-quality-queue ai-quality-backfill-queue ai-optimization-queue knowledge-queue scheduler reverb
+$COMPOSE_PROD up -d --wait ai-quality-deadlines-queue
+$COMPOSE_PROD up -d --remove-orphans app web queue ai-quality-queue ai-quality-backfill-queue ai-quality-deadlines-queue ai-optimization-queue knowledge-queue scheduler reverb generation-queue
 
 # 7. 回填并检查受管图片身份；remaining、terminal、registry_failed 必须都为 0。
 $COMPOSE_PROD run --rm app php artisan geoflow:managed-images:readiness
@@ -178,10 +192,20 @@ $COMPOSE_PROD run --rm app php artisan geoflow:security-audit --json
 
 退出码 `0` 表示没有 finding；退出码 `1` 表示发现问题、需要复核的私网出站例外，或审计无法安全完成。JSON 包含 `schema_version`、`status`、按 severity 汇总的 `summary` 和按稳定 code 排序的 `findings`，不会输出路径、URL、token、owner 或哈希原文。该命令用于 GEOFlow 运行数据与安全配置检查，依赖漏洞检查仍需单独执行 `composer audit`。
 
+部署配置检查使用独立选项，不影响上述默认审计的结果和退出码：
+
+```bash
+$COMPOSE_PROD run --rm app php artisan geoflow:security-audit --config
+```
+
+`--config` 会额外检查调试模式、示例文件中公开的数据库和 Reverb 密钥、会话 Cookie 的 Secure 标记、信任全部来源的代理配置，以及仍在使用的默认管理员密码。
+
+公网入口只转发浏览器使用的 `/reverb/app/`，不再转发 Reverb 的服务端管理接口 `/reverb/apps/`。环境文件缺少 `REVERB_BROADCAST_HOST` 时，服务端广播会走公网域名并失败；升级前请参照 `.env.prod.example` 补齐 `REVERB_BROADCAST_HOST`、`REVERB_BROADCAST_PORT` 和 `REVERB_BROADCAST_SCHEME`。
+
 完成审计处理，再次确认运行中的容器全部来自新镜像，然后将 `GEOFLOW_MANAGED_IMAGE_DELETION_ENABLED=true` 写入生产环境配置，并重新创建会执行图片清理的新版本进程：
 
 ```bash
-$COMPOSE_PROD up -d --force-recreate app queue ai-quality-queue ai-quality-backfill-queue knowledge-queue scheduler
+$COMPOSE_PROD up -d --force-recreate app queue ai-quality-queue ai-quality-backfill-queue ai-quality-deadlines-queue knowledge-queue scheduler generation-queue
 ```
 
 门禁关闭或回填未完成时，数据库记录仍可删除，物理图片文件会安全保留并记录清理失败日志。
@@ -193,6 +217,55 @@ docker compose --env-file .env.prod -f docker-compose.prod.yml up -d --remove-or
 ```
 
 但第一次部署仍建议先观察 `init` 是否完成迁移。
+
+### 3.2 首次启用 Redis 持久化目录
+
+`docker-compose.prod.yml` 和 `docker-compose.prebuilt.yml` 将 `${REDIS_DATA_DIR:-./docker-data/prod/redis}` 挂载到 Redis 的 `/data`。每套实例使用独立目录。全新安装可以直接使用空目录；已有实例首次增加该挂载时，需要将旧 `/data` 中的 RDB、AOF 文件及其子目录一起迁入。仅复制单个 AOF 文件可能遗漏 Redis 多段 AOF 的 manifest 或基础文件。
+
+本次只迁移存储位置，保持原 Redis 镜像版本、密码、Compose 项目名和应用配置。预构建部署将 `COMPOSE_PROD` 中的文件名换成 `docker-compose.prebuilt.yml`，保留实际使用的 `-p` 项目名及其他覆盖文件。以下命令在仓库根目录的独立 Bash 会话中执行；任何一步失败都应停止，保持应用停机并检查原因。
+
+1. 按 3.1 节步骤 1、2 进入维护模式，停止所有入口、Worker、调度器和应用进程，确认没有在途写入。此时保留旧 Redis 容器，暂不执行 `up`、`down`、`rm` 或卷清理。
+2. 记录旧容器，保存快照并停止 Redis，然后复制完整数据。命令通过容器内的 `REDIS_PASSWORD` 完成认证，密码不会出现在命令参数中。
+
+```bash
+set -eu
+REDIS_OLD_CONTAINER=$($COMPOSE_PROD ps -q redis)
+test -n "$REDIS_OLD_CONTAINER"
+REDIS_DATA_PATH=$($COMPOSE_PROD config --format json | python3 -c 'import json,sys; c=json.load(sys.stdin); print(next(v["source"] for v in c["services"]["redis"]["volumes"] if v["target"] == "/data" and v["type"] == "bind"))')
+test -n "$REDIS_DATA_PATH"
+test "$REDIS_DATA_PATH" != /
+mkdir -p ./docker-data/redis-backups
+REDIS_MIGRATION_BACKUP=$(mktemp -d ./docker-data/redis-backups/before-bind.XXXXXX)
+
+docker exec "$REDIS_OLD_CONTAINER" sh -c 'if [ -n "${REDIS_PASSWORD:-}" ]; then export REDISCLI_AUTH="$REDIS_PASSWORD"; fi; exec redis-cli -e SAVE'
+docker exec "$REDIS_OLD_CONTAINER" sh -c 'if [ -n "${REDIS_PASSWORD:-}" ]; then export REDISCLI_AUTH="$REDIS_PASSWORD"; fi; exec redis-cli -e INFO keyspace' > "$REDIS_MIGRATION_BACKUP/keyspace.before"
+docker stop --time 60 "$REDIS_OLD_CONTAINER"
+mkdir "$REDIS_MIGRATION_BACKUP/data"
+docker cp "$REDIS_OLD_CONTAINER:/data/." "$REDIS_MIGRATION_BACKUP/data/"
+
+mkdir -p "$REDIS_DATA_PATH"
+REDIS_DATA_PATH=$(cd "$REDIS_DATA_PATH" && pwd -P)
+test "$REDIS_DATA_PATH" != /
+REDIS_EXISTING_ENTRY=$(find "$REDIS_DATA_PATH" -mindepth 1 -maxdepth 1 -print -quit)
+test -z "$REDIS_EXISTING_ENTRY"
+cp -a "$REDIS_MIGRATION_BACKUP/data/." "$REDIS_DATA_PATH/"
+```
+
+目标目录必须为空。已有文件时，先核实其来源，选择新的实例专用目录并修改 `REDIS_DATA_DIR`，再重新解析 `REDIS_DATA_PATH`；保留两份已有数据。备份位于 Git 忽略的 `docker-data` 下，应按生产数据的权限和备份策略保管。确认复制成功后再重建 Redis；应用和所有写入进程继续保持停止。
+
+3. 启动使用新挂载的 Redis，检查健康状态、数据和持久化状态。
+
+```bash
+$COMPOSE_PROD up -d --wait --wait-timeout 60 --no-deps redis
+$COMPOSE_PROD ps redis
+$COMPOSE_PROD exec -T redis sh -c 'if [ -n "${REDIS_PASSWORD:-}" ]; then export REDISCLI_AUTH="$REDIS_PASSWORD"; fi; exec redis-cli -e PING'
+$COMPOSE_PROD exec -T redis sh -c 'if [ -n "${REDIS_PASSWORD:-}" ]; then export REDISCLI_AUTH="$REDIS_PASSWORD"; fi; exec redis-cli -e INFO keyspace' > "$REDIS_MIGRATION_BACKUP/keyspace.after"
+$COMPOSE_PROD exec -T redis sh -c 'if [ -n "${REDIS_PASSWORD:-}" ]; then export REDISCLI_AUTH="$REDIS_PASSWORD"; fi; exec redis-cli -e INFO persistence'
+```
+
+确认返回 `PONG`、`aof_enabled:1`、`aof_last_write_status:ok`，并对照 `keyspace.before`、`keyspace.after` 及迁移前的队列监控核对各库键数和待处理任务。自然过期的键可能减少，需要区分预期过期与数据缺失。确认目标目录已有 AOF 文件后，继续原升级流程；应用就绪检查通过后再恢复入口和 Worker。
+
+4. 若 Redis 无法启动或核验不符，保持写入进程停止，保存新目录和日志。停止新 Redis，在 `.env.prod` 中将 `REDIS_DATA_DIR` 指向另一个空恢复目录，将保留的完整 `data/` 复制进去，使用原 Redis 镜像重新启动并重复核验。核验通过前持续维护模式。新实例一旦恢复写入，旧快照就不再包含最新数据，此时应先另做最新备份和恢复评估。
 
 ## 4. 访问方式
 
@@ -229,6 +302,32 @@ docker compose --env-file .env.prod -f docker-compose.prod.yml run --rm app \
 | 密码 | 生产环境请设置 `GEOFLOW_ADMIN_PASSWORD`；若留空且账号尚不存在，首次安装会生成一次性随机密码并输出到初始化日志 |
 
 登录地址：站点根 URL + `/geo_admin/login`（默认；若改过 `ADMIN_BASE_PATH` 则把 `geo_admin` 换成你的前缀）。账号已存在时，重复执行安装命令不会重新生成或打印密码。**上线后请立即修改默认或初始化生成的密码。**
+
+### 启用 AI 管家运行时
+
+`harness` 服务默认空闲。未启用时，AI 工作台使用内置的问答流程。启用步骤：
+
+1. 在 `.env.prod` 中填写下面四项。第一项是 AI 工作台的总开关，已经启用的不用改。`GEOFLOW_AI_HARNESS_SECRET` 使用 `openssl rand -hex 32` 生成的随机值，应用和 `harness` 读取同一项。
+
+   ```dotenv
+   GEOFLOW_AI_WORKSPACE_RUNTIME_ENABLED=true
+   GEOFLOW_AI_HARNESS_ENABLED=true
+   GEOFLOW_AI_HARNESS_URL=http://harness:3081
+   GEOFLOW_AI_HARNESS_SECRET=replace-with-random-value
+   ```
+
+2. 重新创建应用和运行时，让新配置生效：
+
+   ```bash
+   $COMPOSE_PROD up -d --force-recreate app harness
+   $COMPOSE_PROD logs --tail 5 harness
+   ```
+
+   日志出现 `listening on http://0.0.0.0:3081` 表示已启动，出现 `standing by idle` 表示没有读到密钥。
+
+3. 确认后台至少有一个已启用并通过普通文本检测的对话模型，再到 AI 工作台提问，确认能够回答。
+
+应用只对 `GEOFLOW_AI_HARNESS_URL` 指定的地址和端口放行内网访问，不需要把它写入 `GEOFLOW_OUTBOUND_PRIVATE_TARGETS`。`harness` 通过 `web` 容器的 8081 端口回调应用，这个端口只在容器网络内使用，不要发布到宿主机。
 
 ### 初始化数据维护规则
 
@@ -283,6 +382,22 @@ docker compose --env-file .env.prod -f docker-compose.prod.yml run --rm \
 
 已有部署不得使用上述 fresh-install 命令；手动迁移也必须先完成 3.1 节的 down、停止排空和 drain confirmation。
 
+### 任务并发与扩容
+
+排队记录保存在数据库 `task_runs`，只有拿到名额的执行才写入 Redis。到期发布和分发由 `queue` 处理，生成由 `generation-queue` 处理，两者互不等待。
+
+| 变量 | 默认 | 作用 |
+| --- | --- | --- |
+| `GEOFLOW_TASK_GENERATION_CONCURRENCY` | `2` | 同时生成的文章数，也是 `generation-queue` 的副本数 |
+| `GEOFLOW_TASK_GENERATION_MODEL_CONCURRENCY` | `2` | 单个 AI 模型的同时生成数，最大 32，不要超过供应商允许的并发 |
+| `GEOFLOW_TASK_RETRY_MAX_SECONDS` | `1800` | 普通失败的最长重试间隔 |
+| `GEOFLOW_TASK_THROTTLE_MAX_WAIT_SECONDS` | `21600` | 持续限流时的最长等待，超过后按失败处理 |
+| `GENERATION_QUEUE_CONTAINER_MEMORY_LIMIT` | `384m` | 每个 `generation-queue` 副本的内存上限 |
+
+调整并发后执行 `$COMPOSE_PROD up -d`，使副本数和准入上限同时生效。内存紧张的服务器可设为 `1`。
+
+从没有 `generation-queue` 的版本升级时，不修改启动命令也能继续运行：系统检测不到该服务时，生成任务自动交给原有 `queue` 执行，同一时刻仍只生成一篇，发布最多等待这一篇完成。启动 `generation-queue` 后约 30 秒内自动切换，排队中的任务不需要重新提交。停用 `generation-queue` 后，约 18 分钟内自动改由 `queue` 处理，遗留的消息会一并移过去。
+
 ## 7. 回滚与更新
 
 已有单套 Compose 部署使用本手动流程更新时，执行 3.1 节；签名受管实例按联合部署指引执行预检后选择策略。`git pull` 与镜像构建应放在停机排空流程内，禁止用 `git pull` → `build` → `up -d` 直接替代该流程。
@@ -292,6 +407,13 @@ docker compose --env-file .env.prod -f docker-compose.prod.yml run --rm \
 - 切回目标 commit / tag
 - 先确认目标版本与当前数据库 schema 兼容
 - 使用与 3.1 节相同的停机排空边界重建并启动目标版本
+- 目标版本没有 `generation-queue` 时，用目标版本执行一次下面的命令，处理留在 `geoflow-generation` 中的专题批次、专题生成和企业知识草稿。旧版本不消费这个队列，不执行时它们会一直停在排队状态
+
+```bash
+$COMPOSE_PROD run --rm --no-deps queue php artisan queue:work redis --queue=geoflow-generation --stop-when-empty --tries=1 --timeout=930
+```
+
+文章任务不受影响：旧版本会在 12 分钟内自动补投等待中的执行。
 
 ## 8. 原理说明
 

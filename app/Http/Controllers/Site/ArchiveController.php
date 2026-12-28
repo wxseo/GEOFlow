@@ -4,7 +4,11 @@ namespace App\Http\Controllers\Site;
 
 use App\Http\Controllers\Controller;
 use App\Models\Article;
+use App\Models\CitySubsiteArticle;
+use App\Services\Site\SiteScopedArticleQuery;
+use App\Services\Site\SiteUrlGenerator;
 use App\Support\Site\ArticleHtmlPresenter;
+use App\Support\Site\CurrentSite;
 use App\Support\Site\SiteSettingsBag;
 use App\Support\Site\SiteThemeViewResolver;
 use Carbon\Carbon;
@@ -17,6 +21,12 @@ use Symfony\Component\HttpKernel\Exception\NotFoundHttpException;
  */
 class ArchiveController extends Controller
 {
+    public function __construct(
+        private readonly SiteScopedArticleQuery $siteArticles,
+        private readonly CurrentSite $currentSite,
+        private readonly SiteUrlGenerator $urls,
+    ) {}
+
     public function index(): View
     {
         $map = SiteSettingsBag::all();
@@ -43,8 +53,7 @@ class ArchiveController extends Controller
             ],
         };
 
-        $archives = Article::query()
-            ->published()
+        $archives = $this->siteArticles->query()
             ->selectRaw("{$yearExpression} AS archive_year")
             ->selectRaw("{$monthExpression} AS archive_month")
             ->selectRaw('COUNT(*) AS archive_count')
@@ -70,7 +79,7 @@ class ArchiveController extends Controller
             'pageDescription' => $siteDescription,
             'pageKeywords' => $siteKeywords,
             'pageOgType' => 'website',
-            'canonicalUrl' => route('site.archive'),
+            'canonicalUrl' => $this->urls->url('/archive'),
         ]);
     }
 
@@ -95,9 +104,8 @@ class ArchiveController extends Controller
         $siteDescription = (string) ($map['site_description'] ?? config('geoflow.site_description', ''));
         $siteKeywords = (string) ($map['site_keywords'] ?? config('geoflow.site_keywords', ''));
 
-        $articles = Article::query()
+        $articles = $this->siteArticles->query()
             ->with(['category', 'author'])
-            ->published()
             ->where(function ($query) use ($start, $end): void {
                 $query->whereBetween('published_at', [$start, $end])
                     ->orWhere(function ($fallback) use ($start, $end): void {
@@ -108,6 +116,23 @@ class ArchiveController extends Controller
             ->orderByDesc('id')
             ->paginate($perPage)
             ->withQueryString();
+
+        if ($this->currentSite->isResolved() && $this->currentSite->isCitySubsite()) {
+            $subsiteId = (int) $this->currentSite->citySubsiteId();
+            $articleIds = $articles->getCollection()->pluck('id')->all();
+            if ($articleIds !== []) {
+                $overrides = CitySubsiteArticle::query()
+                    ->where('city_subsite_id', $subsiteId)
+                    ->whereIn('article_id', $articleIds)
+                    ->get()
+                    ->keyBy('article_id');
+                foreach ($articles->getCollection() as $row) {
+                    if ($row instanceof Article && isset($overrides[$row->id])) {
+                        $overrides[$row->id]->applyOverridesToArticle($row);
+                    }
+                }
+            }
+        }
 
         $summaries = [];
         foreach ($articles as $article) {
@@ -135,7 +160,7 @@ class ArchiveController extends Controller
             'pageDescription' => $pageTitle,
             'pageKeywords' => $siteKeywords,
             'pageOgType' => 'website',
-            'canonicalUrl' => route('site.archive.month', ['year' => $year, 'month' => $month]),
+            'canonicalUrl' => $this->urls->url('/archive/'.$year.'/'.$month),
         ]);
     }
 }

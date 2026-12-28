@@ -2,6 +2,236 @@
 
 This document tracks user-facing updates in the public repository. For future GitHub pushes, update this file together with the Chinese version in `CHANGELOG.md`.
 
+## 2026-12-25
+
+### v3.3.1
+
+Core moves to `3.3.1`, a security and stability update recommended for every site. Version `3.3.0` only changed the source version and was not published separately; its changes are included here.
+
+- Upgrading from `3.2.1` applies 11 new migrations, and upgrading from `3.3.0` source applies 5, both in a maintenance window. See the [3.3.1 upgrade guide](deployment/GEOFLOW_V3_3_1_UPGRADE_en.md).
+- Production Compose adds a `generation-queue` service. With the previous start command, article generation falls back to the existing `queue` service.
+
+#### Task scheduling and concurrency
+
+- Run scheduled publishing and article generation in two separate lanes, so generation no longer holds up publishing and distribution. Due drafts publish on time even while the same task is generating.
+- Admit generation by slots, with 2 global and 2 per-model slots by default, rotating between administrators. Waiting runs stay in the database. Configure `GEOFLOW_TASK_GENERATION_CONCURRENCY` and `GEOFLOW_TASK_GENERATION_MODEL_CONCURRENCY` as described in the [deployment guide](deployment/DEPLOYMENT.md).
+- Honor provider Retry-After, lower concurrency automatically, and keep rate-limited waits out of the retry count. Pause models that fail repeatedly, back off failed tasks, and resume once the model configuration or the task's model changes.
+- Fix duplicate titles when workers share a title library, unlimited recovery after a killed process, one failing task interrupting a whole scheduling round, and city sync tasks that could not be saved on PostgreSQL.
+
+#### AI inspection and article publishing
+
+- Add a publishing progress panel to the article editor that explains what is blocking, what to do next, and who can do it. Every blocking state has an exit.
+- Add human releases: article managers release results that need review, administrators release failed, timed-out, or unavailable inspections, and only super administrators release refused articles. A release needs a reason, is bound to the current text, leaves an audit record, and does not change automatic publishing standards.
+- Keep a refusal in force when inspection is switched off, the article moves to another task, only the keywords change, or an ordinary account lowers the score thresholds. Lifting it takes an edit to the title or body, a full recheck that passes, or a super administrator. Published articles cannot return to refused text, and city subsites cannot show it.
+- Keep the inspection and approval when only whitespace or line endings change. Publishing after editing an approved article keeps the edit and continues once it is approved again.
+- Move the decision policy to `score-release-2`: a serious issue needs a quote from the article and valid evidence to refuse publishing, and missing evidence goes to human review. Earlier results stay valid without a bulk recheck.
+- When automatic optimization is switched off system-wide, passed articles can be published by hand, and those that reach the task's target score can publish automatically, except on hosted sites. See the [inspection runbook (Chinese)](ai-quality-inspection-runbook.md).
+
+#### Security and dependencies
+
+- Strengthen project isolation for city subsites, tasks, and the AI Butler, limit hosted-site article and task work in the AI Butler to super administrators, open topics there by site access, and fix starting and enqueueing tasks from the AI Butler.
+- Strengthen login, password, and token protection: uniform login failure messages, rate limits on password checks, and immediate revocation of old tokens after a password change.
+- Strengthen upload and signature checks in target-site packages. Download and redeploy the package on every existing target site.
+- Generate separate database and Reverb secrets for new one-click installations, and expose only browser Reverb connections through Nginx. Manual deployments need `REVERB_BROADCAST_HOST`, `REVERB_BROADCAST_PORT`, and `REVERB_BROADCAST_SCHEME`.
+- Upgrade `league/commonmark` and `axios` to address security advisories.
+
+#### Account API and runtime stability
+
+- Apply the same account permissions, project scope, and operation receipts across the admin, the account API, and the CLI. The account API is still a pilot, off by default, and opened through an allowlist.
+- Fix the AI Butler runtime `harness` in Docker deployments: the application and the runtime now read the same secret variable, internal callbacks use a separate port of the `web` container, prompts in Chinese as well as cancel and follow-up messages are no longer rejected, answers are returned instead of arriving empty, and stopping the container waits for an answer in progress. See the [deployment guide (Chinese)](deployment/DEPLOYMENT.md#启用-ai-管家运行时) to enable it.
+- Pass `GEOFLOW_NGINX_CITY_SUBSITE_WILDCARDS` to Nginx in production Docker, so wildcard domains for city subsites are served.
+- List the actual reasons at startup when the hosted-site configuration is invalid.
+- Clear rebuildable local caches before the application container starts, so an empty cache left by a power failure no longer blocks startup.
+- Cut repeated queries in topic navigation and article pages, and add an index for related articles.
+- Remove the static `public/robots.txt`, so `/robots.txt` follows the site settings and lists the sitemap addresses. Back up your own rules before upgrading if you edited that file.
+- Translate the accessibility label of the language selector on the admin login page.
+
+## 2026-12-14
+
+### v3.3.0
+
+Core moves to stable `3.3.0`, introducing four-tier RBAC, a Project Management Center with project-scoped data isolation, city subsites, task draft-only mode, AI Workspace DeepSeek Harness Agent integration (Phase 1–5), and runtime, admin UI, and dependency security fixes, with synchronized version metadata and READMEs in six languages; consult GitHub Releases for published assets and upgrade notes.
+
+- Upgrading from `3.2.1` applies 6 new migrations (city subsites, RBAC and projects, and AI Butler Harness tables) in a maintenance window, followed by building frontend assets and restarting runtime processes.
+
+#### Four-tier RBAC and project management (SaaS V1)
+
+- Add a four-tier role model (`super_admin`, `admin`, `staff`, `client`) and per-admin project scope (`all` vs. `assigned`), covering admin pages, API/CLI/AI boundaries, and read-only client isolation.
+- Add the Project Management Center directly above Data Center under Data along with a global project switcher, automatically managing the default primary-site project, exclusive hosted-site channel bindings, member assignments, quick client creation, and per-project lead export permissions.
+- Enforce project-scoped isolation across Data Center analytics, dashboard metrics, leads, articles, tasks, topics, and task monitoring, hardened against project-scoped admin API token escalation, cross-project AI visibility/topic/article optimization/image upload access, multi-project lead export bypasses, and concurrent channel binding races.
+
+#### City subsites and task draft-only mode
+
+- Add city subsite management and storefront routing to organize localized content, categories, and delivery settings by city.
+- Add a draft-only publishing mode to tasks so teams can batch-generate drafts for editorial review before publishing.
+
+#### AI Workspace DeepSeek Harness Agent integration (Phase 1–5)
+
+- Integrate the DeepSeek Harness Agent architecture into the admin AI Workspace with a dedicated Harness runtime (`packages/geoflow-harness`), HMAC-signed internal communication, multi-turn tool execution, persistent sessions, attachments, and protected-action confirmation flows.
+- Expose phased capability gateways for read-only diagnostics, content workflows, distribution/site management, and governance operations, plus scheduled pruning for historical workspace sessions.
+
+#### Universal 3.x site theme compatibility
+
+- Site theme packages continue defaulting to `3.*`, and `SiteThemePackageGuard::package()` now applies the same `effectiveRequirements()` major-version relaxation as `unpack()` so templates remain universally compatible across all `3.x` releases (`3.1`, `3.2`, `3.3`, `3.5`, etc.) and only require adaptation on `4.0+` major upgrades.
+
+#### Admin controls, runtime stability, and dependency security
+
+- Standardize single-select arrows (16px trailing inset and 44px text reserve), align user menus and disclosure spacing, and fix update notice version comparisons and release metadata display.
+- Increase article body generation timeout to 600 seconds, add GLM Preview thinking budget and safety diagnostics, and fix quality scheduling, category year filtering, and shared Blade compilation.
+- Resolve Composer security advisories in root (16 advisories across 8 packages) and `packages/geoflow-cli` (8 advisories across 3 packages), bump `laravel/ai` to `^0.11.3` with `StreamErrorException` compatibility, and upgrade `dompurify` in `package-lock.json` to clear `npm audit` high-severity advisories.
+
+## 2026-11-10
+
+### v3.2.1
+
+Core moves to stable `3.2.1`, bringing together the 3.2 preview work and subsequent public repository updates, with synchronized metadata and READMEs in six languages; consult GitHub Releases for published assets and upgrade notes.
+
+- Production images install locked dependencies from the public npm registry and retain integrity checks. Installation examples use the version document attached to the latest stable GitHub Release.
+- Upgrading from 3.1.0 applies 28 new migrations in a maintenance window. Managed deployments use Updater 0.5.0 with protocol 5. See the [3.2.1 upgrade guide](deployment/GEOFLOW_V3_2_1_UPGRADE_en.md).
+
+#### Topics and content production
+
+- Add topics and AI topic tasks with source grouping, bulk creation, review, publication, scheduled maintenance, and three reading layouts, connected to the homepage, navigation, article backlinks, and Sitemap.
+- Add PDF and PPTX text extraction to knowledge bases and enterprise knowledge alongside TXT, Markdown, and DOCX imports, with OCR required first for scans and image-only documents.
+- Use image library remarks and tags for AI article illustrations, enforce task image limits, and fall back to interval insertion when the model selects none.
+- Improve bulk article actions, score-based AI approval, and automatic publication while preserving manual holds, rejection, and quality blocks and preventing late results from overwriting newer human decisions.
+
+#### Assisted platform publishing and AI visibility
+
+- Connect Toutiao, Sohu, and NetEase web channels to manual work orders and the Chrome assistant, with assignment, result receipts, and exception reconciliation, while operators confirm final publication.
+- Add topic assignment, source and competitor evidence, and word-cloud cleanup to AI visibility, alongside keyword-library collection and source analysis.
+
+#### Runtime and upgrades
+
+- Fix production Redis AOF persistence, AI model connection hints, category filters, and hosted theme access, and add GEO discovery files and validated short theme videos.
+- Back up the database, themes, and configuration, drain old workers in a maintenance window, apply the upgrade-plan migrations, build frontend assets, and restart runtime processes.
+- CLI `0.4.0-preview.2` and Skill `1.2.0-preview.2` retain their preview status, managed upgrades use signed packages and an Updater build explicitly compatible with Core `3.2.1`, and remote theme publication and rollback remain pending.
+
+#### Theme compatibility across versions
+
+- Frontend theme packages default to the entire 3.x series, including 3.1, 3.2, 3.3, patch releases, and previews, while explicit minimum versions and feature dependencies remain enforced.
+- Legacy packages with an automatically generated exact version lock use major-version compatibility during import and re-export, preserving original files and installation receipts.
+- Ordinary themes use the basic compatible package format, topic themes declare their actual interface dependencies, and the inspection page shows the supported range and version mismatch details.
+
+#### Dependency security fixes
+
+- Update affected Symfony components in the application and standalone CLI to 7.4.23, fixing upstream issues in request URLs, proxy trust, route matching, filesystem paths, and YAML parsing while keeping dependency declarations and the package set unchanged.
+
+See the [Symfony security advisory](https://symfony.com/cve-2026-118516) and [Filesystem advisory](https://github.com/symfony/symfony/security/advisories/GHSA-6prc-h956-hxjq).
+
+#### AI visibility collection panel
+
+- The keyword collection panel shows the selected count per library and overall, keeps the selection limit aligned with the server validation, and clears the excess selection automatically.
+- Keywords successfully collected in the last 7 days are marked and skipped by Select all. Manual selection allows resampling, failed requests remain retryable, and keyword matching uses the normalization applied to topic assignment.
+
+#### Volcengine multimodal embeddings
+
+- Fix Volcengine multimodal embedding connection tests, knowledge indexing, and queries, with one official API request and quota/usage record per independent text.
+- Multimodal models using `ep-*` IDs require the full `/embeddings/multimodal` URL; text models keep their existing endpoint, and switching protocols requires a knowledge index resync.
+
+See [Knowledge document import](knowledge-import.md#火山方舟-embedding-配置) for configuration.
+
+#### Link pool and live prompt testing
+
+- Distribution management adds internal link placement for the primary site and first-party hosted sites, including a link library, import preflight, campaigns, recommendation previews, site controls, and an emergency stop.
+- Article recommendations support site articles and health-checked external links, selected by source site, category, keywords, and campaign rules. Metrics distinguish server output, reader visibility, and clicks.
+- Site themes can report recommendation support. Super administrators can adapt and roll back themes when shared storage and HTTP readback are available.
+- Prompt editing adds live testing of unsaved drafts, knowledge retrieval, manual or library titles, streamed generation, cancellation, and AI diagnostics linked to source text.
+- Theme adaptation and prompt testing follow administrator model access, quota, and usage auditing. Regression checks cover queue cache refresh, displayed-link metrics, desktop layouts, and mobile layouts.
+- Three link-pool migrations require maintenance mode. Back up the database and themes, build frontend assets, and drain old workers before upgrading.
+
+See [Link pool and live prompt testing](operations/link-pool-and-prompt-test.md) for configuration, operation, and metric definitions.
+
+#### Egress proxy for WAF-protected targets
+
+- The hardened outbound gateway can route an explicit host allowlist through an egress proxy; direct connections remain the default and the proxy is only enabled when both GEOFLOW_OUTBOUND_PROXY and GEOFLOW_OUTBOUND_PROXY_HOSTS are configured.
+- Proxied connections use the validated target IP while preserving Host and TLS verification; exact private-target exceptions remain direct. Supported proxy schemes are http, https, socks5 and socks5h.
+- Added operator documentation: [Egress proxy for WAF-protected targets](operations/outbound-egress-proxy.md).
+
+## 2026-10-01
+
+### v3.2.0-beta.2 (historical preview)
+
+This section preserves preview changes since `v3.2.0-beta.1`, when the GitHub Release and distribution archives were still pending; see `v3.2.1` above for the subsequent stable version.
+
+#### Topics and theme management
+
+- Content management adds a topic library with article grouping, ordering, bulk creation, review, publication, and recoverable trash.
+- Topic tasks use title libraries and AI generation, with per-row scopes and layouts, source validation, scheduled maintenance, pause and resume, and failed-run retries.
+- Public topic lists and detail pages provide structured summaries, genuine update dates, tags, source citations, FAQs, and three reading layouts.
+- Built-in themes support topic navigation, homepage modules, and article backlinks, while canonical paths, pagination, and sitemaps follow publication eligibility.
+- Theme settings separate the current theme, six curated themes, personal themes, and archives, with search, version groups, bulk archive and restore, and previews.
+- The GEOFlow Skill adds topic management, task creation, and topic theme design, replication, and editing workflows.
+
+#### Article workflows and admin fixes
+
+- Article bulk actions use the current selection and report success, no change, blocked, conflict, or failure for each article.
+- Task auto-publication consistently follows review settings, the current AI passing score, and publication intervals, while respecting manual holds, rejection, pauses, and explicit non-publication markers in article text.
+- Late quality and optimization results cannot override newer manual actions, while publication and distribution are recorded separately with recoverable delivery handoffs.
+- Fix fixed and random category assignment, SEO keyword and summary settings, and add a preview-and-review tool for restoring historical article workflows.
+- Fix blank pages after saving AI Workspace settings, settings sections staying collapsed after canceling URL changes, and the DeepSeek API key placeholder.
+- Keep long site names within narrow screens in the news theme and preserve usable mobile navigation on home, article, and topic pages.
+
+#### GEO discovery, theme video, and security
+
+- The primary site automatically serves `llms.txt` and `sitemap.txt`, while target-site packages add discovery files and sitemap shards that respect crawl policies and public-content eligibility.
+- Theme packages support validated short videos with click-to-play behavior, with video validation dependencies, upload limits, and request rate limits included in official containers.
+- Apply security fixes to the framework, Markdown parser, file storage, frontend request library, and HTML sanitizer.
+
+#### Versions and upgrade notes
+
+- Companion source versions are Core `3.2.0-beta.2`, CLI `0.4.0-preview.2`, and Skill `1.2.0-preview.2`, with an Updater build that explicitly declares compatibility with this Core contract.
+- Upgrading from `beta.1` adds nine maintenance-mode migrations, two for article workflows and seven for topics; back up the database, themes, and configuration, drain old workers, build frontend assets, and upgrade during maintenance.
+- API/CLI creation of article tasks requires an explicit `need_review` field; recheck older AI quality reports, keep historical held articles unchanged, and preview and review each restoration.
+- Theme videos require `ffprobe`, so custom runtime environments need the documented dependency and verified upload limits.
+- This remains a development and isolated-testing preview, with official signed distribution, native dual-architecture recovery, and production acceptance pending, while remote theme publication and rollback remain unavailable.
+
+See [Topics and theme management](implementations/topic-channel-implementation.md), [Article workflow recovery](operations/article-workflow-recovery.md), [Theme packages and video](site-themes/theme-packages.md), and [Remote management preview scope](api/remote-management-preview.md).
+
+## 2026-09-16
+
+### v3.2.0-beta.1
+
+- Core advances to `3.2.0-beta.1`; CLI `0.4.0-preview.1` adds a standalone PHAR, signed-bundle installation and interrupted-update recovery, named profiles, explicit login scopes, identity binding, and current-token revocation.
+- Task enqueue gains receipts and client request IDs for lost-response lookup, duplicate protection, and recovery after logging back into the same account. Theme drafts do not yet support receipt recovery.
+- Built-in and installed primary-site themes support remote drafts, chunked file reads, atomic incremental changes, signed previews with real content, and discard, without manual theme-package round trips for draft editing.
+- Native template code requires a trusted super administrator, explicit code scope, and a short-lived password grant. Admin appearance writes share a lock and version conflict checks.
+- Skill `1.2.0-preview.1` defaults to the remote CLI. Added operation/route coverage records, a preview contract, and CI installation verification.
+- Core and Updater add remote action plans, durable admission records, and receipt lookup. Full recovery records a recovery epoch, invalidates old credentials, and quarantines background work; uncertain responses are reconciled through the original receipt without automatic resend.
+- Five maintenance-mode migrations extend the data model. Theme publication, rollback, full administration, multiple sites, and official signed distribution remain pending; see [current coverage](api/remote-management-preview.md).
+
+## 2026-09-13
+
+### URL change risk controls
+
+- Primary/hosted article rules, existing category URL identifiers and link-changing article category moves require a super administrator, an impact check, a centered risk dialog and typed confirmation. API and automation requests cannot bypass this workflow.
+- Added category identifier history, deleted-name reservations, scope data versions and change records, with stale-report detection, concurrency checks, idempotent confirmation and direct historical-address redirects.
+- Impact checks, private migration files, sitemaps and hosted URL refreshes run in resumable batches with explicit failure states. Upgrading preserves current URL rules and the configured admin path.
+- See the [URL risk-control operations guide](deployment/URL_CHANGE_RISK_CONTROL.md) for upgrade requirements, resource limits and measured results.
+
+## 2026-09-12
+
+### Article permalink rules
+
+- Site settings now provide six permalink presets and constrained custom patterns built from `{slug}`, `{id}`, `{category}`, `{year}`, `{month}`, and `{day}`.
+- Activation uses a check-and-preview confirmation flow with a downloadable migration map. Historical patterns, old slugs, old categories, mismatched dates, and `/article/{slug}` compatibility URLs redirect once to the current canonical URL.
+- Canonical metadata, Open Graph, JSON-LD, internal article links, sitemaps, view analytics, and first-party hosted-site remote URLs now share the same permalink generator.
+- First-party hosted sites can use independent policies. GEOFlow Agent target packages now advertise capability 1.3 with dynamic matching, a private static manifest, atomic activation, and Apache, Nginx, and BaoTa fallbacks.
+
+## 2026-09-11
+
+### Local reverse-proxy origin fidelity
+
+- Fixed local Docker gateway handling when a host reverse proxy terminates TLS, so admin forms and redirects retain the public HTTPS scheme and port.
+- Local Compose now trusts only its direct Nginx caller by default and validates forwarded schemes and ports. Subdirectory deployments use `GEOFLOW_FORWARDED_PREFIX` as the fixed public prefix, overriding the client-supplied header.
+- Upgrade note: root Compose deployments that previously relied only on an outer proxy to send `X-Forwarded-Prefix` must add the fixed prefix to `.env` before rebuilding the `web` container.
+
+### Idempotent WordPress distribution
+
+- WordPress distribution now reuses the known remote post ID for each article and channel. Saving unchanged content skips delivery, while content or channel changes update the same remote post.
+- When a WordPress create request times out, returns a server error, or omits a valid ID, GEOFlow reconciles the result by slug across post statuses. Results that cannot be identified uniquely are marked for manual reconciliation and excluded from automatic retries.
+- Immediate admin updates and deletions use dedicated action records while retaining the publish mapping. Remote ID conflicts preserve the known identity and block further overwrites.
+
 ## 2026-09-09
 
 ### v3.1.0

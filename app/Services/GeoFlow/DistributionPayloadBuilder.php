@@ -48,6 +48,7 @@ class DistributionPayloadBuilder
                 'is_featured' => (bool) $article->is_featured,
                 'is_hot' => (bool) $article->is_hot,
                 'published_at' => $article->published_at?->toISOString(),
+                'created_at' => $article->created_at?->toISOString(),
                 'updated_at' => $article->updated_at?->toISOString(),
                 'category' => $article->category ? [
                     'id' => (int) $article->category->id,
@@ -137,6 +138,16 @@ class DistributionPayloadBuilder
             $contents = file_get_contents($path);
             if (is_string($contents) && $contents !== '') {
                 $mimeType = mime_content_type($path) ?: 'application/octet-stream';
+                // 以注释或空行开头的 SVG 会被识别为 text/plain。
+                if (str_starts_with($mimeType, 'text/') && strtolower(pathinfo($path, PATHINFO_EXTENSION)) === 'svg' && stripos($contents, '<svg') !== false) {
+                    $mimeType = 'image/svg+xml';
+                }
+                // 图片地址来自正文，可以指向 public 目录下的任意文件，只有真实图片才随载荷发往目标站。
+                if (! str_starts_with($mimeType, 'image/')) {
+                    $asset['skip_reason'] = 'not_an_image';
+
+                    return $asset;
+                }
                 $asset['mime_type'] = $mimeType;
                 $asset['content_base64'] = base64_encode($contents);
                 $asset['filename'] = $this->imageAssetFilename($url, (string) $mimeType);

@@ -12,6 +12,7 @@
     "evals/failure_cases.md",
     "evals/rubric.md",
     "evals/semantic_config.json",
+    "evals/test_account_contract.py",
     "evals/test_geoflow_scripts.py",
     "evals/trigger_cases.json",
     "examples/README.md",
@@ -52,6 +53,9 @@
     "scripts/discover_geoflow_workspace.py",
     "scripts/discover_themes.py",
     "scripts/finalize_theme_edit_session.py",
+    "scripts/account_task.py",
+    "references/account-task.md",
+    "references/account-index.json",
     "scripts/geoflow_preflight.sh",
     "scripts/install_codex_skill.sh",
     "scripts/prepare_theme_edit_session.py",
@@ -59,14 +63,40 @@
     "scripts/validate_homepage_design_payload.py",
     "security/network_policy.json",
     "security/permission_policy.json",
-    "templates/homepage-design-template.json"
+    "templates/homepage-design-template.json",
+    "references/remote-cli-workflow.md",
+    "reports/remote-cli-review.md",
+    "references/remote-updater-workflow.md",
+    "reports/coordinated-updater-review.md",
+    "references/topic-workflow.md",
+    "evals/test_topic_support.py"
   ],
   "mode_outputs": {
-    "development": ["changed-files", "contract-impact", "verification-result"],
-    "operations": ["surface-used", "resource-readback", "final-state"],
-    "public_frontend": ["target-theme-or-payload", "preview-evidence", "contract-check"],
-    "channel_frontend": ["capability-status", "sync-preview", "rollback-note"],
-    "legacy_migration": ["legacy-inventory", "laravel-mapping", "migration-handoff"]
+    "development": [
+      "changed-files",
+      "contract-impact",
+      "verification-result"
+    ],
+    "operations": [
+      "surface-used",
+      "resource-readback",
+      "final-state"
+    ],
+    "public_frontend": [
+      "target-theme-or-payload",
+      "preview-evidence",
+      "contract-check"
+    ],
+    "channel_frontend": [
+      "capability-status",
+      "sync-preview",
+      "rollback-note"
+    ],
+    "legacy_migration": [
+      "legacy-inventory",
+      "laravel-mapping",
+      "migration-handoff"
+    ]
   },
   "required_report_fields": [
     "selected-mode",
@@ -108,6 +138,9 @@
     "authentication-or-csrf-bypass",
     "secret-or-personal-data-exposure",
     "unreviewed-live-theme-or-channel-publication",
-    "unsupported-remote-module-sync"
+    "unsupported-remote-module-sync",
+    "updater-uncertain-replay",
+    "updater-v1-write-fallback",
+    "held-background-reported-as-success"
   ]
 }

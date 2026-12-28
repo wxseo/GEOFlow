@@ -19,22 +19,29 @@ class TaskRun extends Model
         'task_id',
         'status',
         'article_id',
+        'topic_id', 'content_type',
         'error_message',
         'duration_ms',
         'meta',
         'started_at',
         'finished_at',
+        'lane',
+        'available_at',
+        'dispatched_at',
+        'wait_reason',
     ];
 
     protected function casts(): array
     {
         return [
             'task_id' => 'integer',
-            'article_id' => 'integer',
+            'article_id' => 'integer', 'topic_id' => 'integer',
             'duration_ms' => 'integer',
             'meta' => 'array',
             'started_at' => 'datetime',
             'finished_at' => 'datetime',
+            'available_at' => 'datetime',
+            'dispatched_at' => 'datetime',
             'model_access_admin_id' => 'integer',
             'ai_config_access_version' => 'integer',
             'requested_ai_model_id' => 'integer',
@@ -42,6 +49,11 @@ class TaskRun extends Model
             'model_resolved_at' => 'datetime',
             'resolver_policy_version' => 'integer',
         ];
+    }
+
+    public function topic(): BelongsTo
+    {
+        return $this->belongsTo(Topic::class);
     }
 
     public function task(): BelongsTo

@@ -2,6 +2,7 @@
 
 return [
     'runtime_enabled' => filter_var(env('GEOFLOW_AI_WORKSPACE_RUNTIME_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
+    'force_disabled' => filter_var(env('GEOFLOW_AI_WORKSPACE_FORCE_DISABLED', false), FILTER_VALIDATE_BOOLEAN),
     'retention_days' => max(1, (int) env('GEOFLOW_AI_WORKSPACE_RETENTION_DAYS', 90)),
     'global_concurrency' => max(1, (int) env('GEOFLOW_AI_WORKSPACE_GLOBAL_CONCURRENCY', 10)),
     'concurrency_cache_store' => env('GEOFLOW_AI_WORKSPACE_CONCURRENCY_CACHE_STORE', 'redis'),
@@ -24,5 +25,19 @@ return [
     'require_verified_model' => filter_var(env('GEOFLOW_AI_WORKSPACE_REQUIRE_VERIFIED_MODEL', true), FILTER_VALIDATE_BOOLEAN),
     'prompt_versions' => [
         'admin_help' => '2.0.0',
+    ],
+    'harness' => [
+        'enabled' => filter_var(env('GEOFLOW_AI_HARNESS_ENABLED', false), FILTER_VALIDATE_BOOLEAN),
+        'base_url' => rtrim((string) env('GEOFLOW_AI_HARNESS_URL', 'http://127.0.0.1:3081'), '/'),
+        'shared_secret' => (string) env('GEOFLOW_AI_HARNESS_SECRET', ''),
+        'connect_timeout_seconds' => max(2, (int) env('GEOFLOW_AI_HARNESS_CONNECT_TIMEOUT', 5)),
+        'stream_timeout_seconds' => max(30, (int) env('GEOFLOW_AI_HARNESS_STREAM_TIMEOUT', 300)),
+        'max_signature_skew_seconds' => max(10, (int) env('GEOFLOW_AI_HARNESS_MAX_SKEW_SECONDS', 60)),
+        'sandbox' => [
+            'timeout_ms' => max(1000, min(30000, (int) env('GEOFLOW_AI_HARNESS_SANDBOX_TIMEOUT_MS', 15000))),
+            'max_heap_mb' => max(32, min(512, (int) env('GEOFLOW_AI_HARNESS_SANDBOX_MAX_HEAP_MB', 128))),
+            'max_calls_per_run' => max(1, min(100, (int) env('GEOFLOW_AI_HARNESS_SANDBOX_MAX_CALLS', 25))),
+            'max_rows_per_query' => max(10, min(1000, (int) env('GEOFLOW_AI_HARNESS_SANDBOX_MAX_ROWS', 500))),
+        ],
     ],
 ];

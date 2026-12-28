@@ -38,6 +38,8 @@ class OperationRegistry
             'article.update' => self::operation('article.update', 'PATCH', 'articles/{article}', idempotent: true),
             'article.review' => self::operation('article.review', 'POST', 'articles/{article}/review', idempotent: true),
             'article.publish' => self::operation('article.publish', 'POST', 'articles/{article}/publish', idempotent: true),
+            'article.schedule' => self::operation('article.schedule', 'POST', 'articles/{article}/schedule', idempotent: true),
+            'article.hold' => self::operation('article.hold', 'POST', 'articles/{article}/hold', idempotent: true),
             'article.ai-quality-status' => self::operation('article.ai-quality-status', 'GET', 'articles/{article}/ai-quality/status'),
             'article.ai-quality-recheck' => self::operation('article.ai-quality-recheck', 'POST', 'articles/{article}/ai-quality/recheck', idempotent: true),
             'article.ai-quality-override' => self::operation('article.ai-quality-override', 'POST', 'articles/{article}/ai-quality/override', idempotent: true),
@@ -46,6 +48,8 @@ class OperationRegistry
             'article.ai-optimization-candidate' => self::operation('article.ai-optimization-candidate', 'GET', 'articles/{article}/ai-quality/optimization/candidate'),
             'article.ai-optimization-apply' => self::operation('article.ai-optimization-apply', 'POST', 'articles/{article}/ai-quality/optimization/{run}/apply', idempotent: true),
             'article.ai-optimization-cancel' => self::operation('article.ai-optimization-cancel', 'POST', 'articles/{article}/ai-quality/optimization/{run}/cancel', idempotent: true),
+            'article.ai-optimization-rollback' => self::operation('article.ai-optimization-rollback', 'POST', 'articles/{article}/ai-quality/optimization/{run}/rollback', idempotent: true),
+            'article.ai-optimization-run-candidate' => self::operation('article.ai-optimization-run-candidate', 'GET', 'articles/{article}/ai-quality/optimization/{run}/candidate'),
             'article.trash' => self::operation('article.trash', 'POST', 'articles/{article}/trash', idempotent: true),
         ];
     }

@@ -12,6 +12,10 @@ use App\Models\ArticleAiQualityCheck;
 use App\Models\ArticleDistribution;
 use App\Models\Author;
 use App\Models\Category;
+use App\Models\ChinaRegion;
+use App\Models\CitySubsite;
+use App\Models\CitySubsiteArticle;
+use App\Models\CitySubsiteConfig;
 use App\Models\DistributionChannel;
 use App\Models\EnterpriseKnowledgeProject;
 use App\Models\ImageLibrary;
@@ -21,7 +25,9 @@ use App\Models\KnowledgeFactGenerationRun;
 use App\Models\KnowledgeFactLibrary;
 use App\Models\LeadForm;
 use App\Models\LeadSubmission;
+use App\Models\LinkPoolThemeAdaptation;
 use App\Models\ManualPublication;
+use App\Models\Project;
 use App\Models\Prompt;
 use App\Models\SiteThemeReplication;
 use App\Models\SystemUpdateBackup;
@@ -29,16 +35,22 @@ use App\Models\SystemUpdateRun;
 use App\Models\Task;
 use App\Models\TitleGenerationRun;
 use App\Models\TitleLibrary;
+use App\Models\TopicBuildRun;
+use App\Models\TopicImportBatch;
+use App\Models\UrlChangeRequest;
 use App\Models\UrlImportJob;
 use App\Services\Admin\SiteThemePackageService;
+use App\Services\Topics\TopicService;
 use App\Support\AdminUiRegistry;
 use Database\Seeders\UiV3ReviewSeeder;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Routing\Route as LaravelRoute;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Route;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
 use Tests\Support\ThemePackageFixture;
 use Tests\TestCase;
 
@@ -87,7 +99,7 @@ class AdminUiV3FullPageSmokeTest extends TestCase
             ->sortBy(fn (LaravelRoute $route): string => (string) $route->getName())
             ->values();
 
-        $this->assertCount(106, $shellRoutes);
+        $this->assertCount(141, $shellRoutes);
 
         foreach ($shellRoutes as $route) {
             $routeName = (string) $route->getName();
@@ -154,10 +166,10 @@ class AdminUiV3FullPageSmokeTest extends TestCase
                 && str_starts_with($route->getName(), 'admin.'))
             ->groupBy(fn (LaravelRoute $route): string => (string) $registry->routeClassification((string) $route->getName()));
 
-        $this->assertCount(3, $routesByClassification->get('special', collect()));
+        $this->assertCount(4, $routesByClassification->get('special', collect()));
         $this->assertCount(3, $routesByClassification->get('redirect', collect()));
-        $this->assertCount(6, $routesByClassification->get('download', collect()));
-        $this->assertCount(14, $routesByClassification->get('endpoint', collect()));
+        $this->assertCount(10, $routesByClassification->get('download', collect()));
+        $this->assertCount(22, $routesByClassification->get('endpoint', collect()));
 
         $this->get(route('admin.login'))
             ->assertOk()
@@ -177,6 +189,12 @@ class AdminUiV3FullPageSmokeTest extends TestCase
             ->assertSee('Fixture home')
             ->assertDontSee('data-gf-shell', false);
 
+        $authenticated
+            ->get(route('admin.site-settings.themes.preview.frame', $parameters['admin.site-settings.themes.preview.frame']))
+            ->assertOk()
+            ->assertSee('Fixture home')
+            ->assertDontSee('data-gf-shell', false);
+
         foreach ($routesByClassification->get('redirect', collect()) as $route) {
             $routeName = (string) $route->getName();
             $this
@@ -192,6 +210,12 @@ class AdminUiV3FullPageSmokeTest extends TestCase
                 ->withSession([Admin::AUTH_VERSION_SESSION_KEY => (int) $admin->auth_version])
                 ->actingAs($admin, 'admin')
                 ->get(route($routeName, $parameters[$routeName] ?? []));
+
+            if ($routeName === 'admin.ai-prompts.tests.show') {
+                $response->assertNotFound();
+
+                continue;
+            }
 
             $this->assertSame(200, $response->status(), $routeName);
             $identity = $registry->pageIdentity($routeName);
@@ -252,7 +276,7 @@ class AdminUiV3FullPageSmokeTest extends TestCase
         $this->get(route('admin.login'))
             ->assertOk()
             ->assertSee('gf-login-v3', false)
-            ->assertSee('aria-label="'.e(__('admin.auth.language_label')).'"', false);
+            ->assertSee('aria-label="'.e(__('admin.login.language_label')).'"', false);
 
         $standardAdmin = Admin::query()->create([
             'username' => 'ui_v3_standard_reviewer',
@@ -319,12 +343,19 @@ class AdminUiV3FullPageSmokeTest extends TestCase
             'admin.site-settings.theme-packages.exports.download' => ['token' => $export['token']],
             'admin.site-settings.theme-packages.preview' => ['themeId' => 'fixture-theme'],
             'admin.site-settings.theme-packages.preview.frame' => ['themeId' => 'fixture-theme'],
+            'admin.site-settings.themes.preview' => ['themeId' => 'fixture-theme'],
+            'admin.site-settings.themes.preview.frame' => ['themeId' => 'fixture-theme'],
         ];
     }
 
     /** @return array<string, array<string, int|string>> */
     private function routeParameters(): array
     {
+        $adaptation = LinkPoolThemeAdaptation::query()->create([
+            'id' => (string) Str::uuid(),
+            'site_key' => 'primary', 'theme_id' => 'default', 'admin_id' => Admin::query()->firstOrFail()->id,
+            'status' => 'failed', 'phase' => 'failed', 'error_message' => 'Review fixture',
+        ]);
         $admin = Admin::query()->where('username', 'ui_v3_reviewer')->firstOrFail();
         $aiConversation = AiConversation::query()->firstOrCreate([
             'id' => '01987f84-7f01-7000-8000-000000000001',
@@ -334,11 +365,25 @@ class AdminUiV3FullPageSmokeTest extends TestCase
             'title' => 'UI V3 AI Workspace Review',
         ]);
         $article = Article::query()->where('slug', 'ui-v3-review-article')->firstOrFail();
+        $linkCampaignId = DB::table('link_campaigns')->insertGetId([
+            'source_site_key' => 'primary', 'name' => 'UI V3 review campaign', 'mode' => 'manual',
+            'status' => 'draft', 'source_rules_json' => '{}', 'exclusions_json' => '[]',
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
         $author = Author::query()->where('email', 'ui-v3-review-author@example.test')->firstOrFail();
         $category = Category::query()->where('slug', 'ui-v3-review')->firstOrFail();
         $channel = DistributionChannel::query()->where('name', UiV3ReviewSeeder::CHANNEL_NAME)->firstOrFail();
         $hostedChannel = DistributionChannel::query()->where('name', UiV3ReviewSeeder::HOSTED_CHANNEL_NAME)->firstOrFail();
+        $urlChange = UrlChangeRequest::query()->create([
+            'admin_id' => $admin->id, 'auth_version' => $admin->auth_version,
+            'operation' => 'primary', 'old_value' => '/article/{slug}', 'new_value' => '/{slug}.html',
+            'status' => 'completed', 'versions' => [], 'sites' => [], 'summary' => [],
+            'progress' => ['segments' => 0, 'rows' => 0], 'applied_at' => now(), 'finished_at' => now(),
+        ]);
+        $hostedUrlChange = $urlChange->replicate()->fill(['operation' => 'hosted', 'target_id' => $hostedChannel->id]);
+        $hostedUrlChange->save();
         $distribution = ArticleDistribution::query()->where('idempotency_key', 'ui-v3-review-distribution')->firstOrFail();
+        $managedProject = Project::query()->firstOrFail();
         $project = EnterpriseKnowledgeProject::query()->where('name', UiV3ReviewSeeder::ENTERPRISE_PROJECT_NAME)->firstOrFail();
         $imageLibrary = ImageLibrary::query()->where('name', UiV3ReviewSeeder::IMAGE_LIBRARY_NAME)->firstOrFail();
         $keywordLibrary = KeywordLibrary::query()->where('name', UiV3ReviewSeeder::KEYWORD_LIBRARY_NAME)->firstOrFail();
@@ -415,8 +460,49 @@ class AdminUiV3FullPageSmokeTest extends TestCase
             'policy_hash' => hash('sha256', 'ui-v3-optimization-policy'),
         ]);
 
+        $topic = app(TopicService::class)->create('primary', ['title' => 'UI V3 topic review', 'intro' => 'Topic review fixture'], $admin->id);
+        $revision = $topic->revisions()->create(['number' => 1, 'draft_version' => 1, 'payload' => $topic->draft_payload, 'created_by_admin_id' => $admin->id, 'created_at' => now()]);
+        $batch = TopicImportBatch::query()->create(['request_key' => (string) Str::uuid(), 'owner_admin_id' => $admin->id, 'site_key' => 'primary', 'settings' => ['mode' => 'draft', 'after' => 'draft_only'], 'rows' => [], 'status' => 'completed']);
+        $topicRun = TopicBuildRun::query()->create(['request_key' => (string) Str::uuid(), 'site_key' => 'primary', 'topic_id' => $topic->id, 'owner_admin_id' => $admin->id, 'identity' => [], 'input' => [], 'status' => 'completed', 'phase' => 'finished', 'result' => [], 'finished_at' => now()]);
+
+        $cityProvince = ChinaRegion::query()->firstOrCreate(['adcode' => '320000'], [
+            'parent_adcode' => null, 'level' => 1, 'region_kind' => 'province', 'name' => '江苏省', 'short_name' => '江苏',
+            'province_short_name' => '江苏', 'pinyin' => 'jiangsu', 'pinyin_short' => 'js', 'default_slug' => 'jiangsu',
+            'province_adcode' => '320000', 'city_adcode' => null, 'tier' => 1, 'is_hk_mo_tw' => false, 'sort_order' => 1,
+        ]);
+        $cityRegion = ChinaRegion::query()->firstOrCreate(['adcode' => '320500'], [
+            'parent_adcode' => $cityProvince->adcode, 'level' => 2, 'region_kind' => 'prefecture', 'name' => '苏州市', 'short_name' => '苏州',
+            'province_short_name' => '江苏', 'pinyin' => 'suzhou', 'pinyin_short' => 'sz', 'default_slug' => 'suzhou',
+            'province_adcode' => '320000', 'city_adcode' => '320500', 'tier' => 2, 'is_hk_mo_tw' => false, 'sort_order' => 2,
+        ]);
+        $cityConfig = CitySubsiteConfig::query()->firstOrCreate(['target_type' => CitySubsiteConfig::TARGET_PRIMARY], [
+            'name' => 'UI V3 城市分站', 'enabled' => true, 'root_domain' => 'ui-v3-city.test',
+        ]);
+        $citySubsite = CitySubsite::query()->firstOrCreate([
+            'config_id' => $cityConfig->id,
+            'region_adcode' => $cityRegion->adcode,
+        ], [
+            'slug' => 'suzhou', 'hostname' => 'suzhou.ui-v3-city.test',
+            'status' => CitySubsite::STATUS_ONLINE, 'indexing_status' => CitySubsite::INDEXING_INDEX,
+        ]);
+        $citySubsiteArticle = CitySubsiteArticle::query()->firstOrCreate([
+            'city_subsite_id' => $citySubsite->id,
+            'article_id' => $article->id,
+        ], [
+            'source_type' => CitySubsiteArticle::SOURCE_MANUAL,
+            'status' => CitySubsiteArticle::STATUS_PUBLISHED,
+            'published_at' => now(),
+        ]);
+
         return [
+            'admin.link-pool.theme-adaptations.show' => ['adaptationId' => $adaptation->id],
+            'admin.link-pool.campaigns.edit' => ['campaignId' => $linkCampaignId],
             'admin.ai-workspace.conversations.show' => ['conversation' => $aiConversation->id],
+            'admin.url-changes.show' => ['urlChange' => $urlChange->id],
+            'admin.url-changes.status' => ['urlChange' => $urlChange->id],
+            'admin.url-changes.articles' => ['urlChange' => $urlChange->id],
+            'admin.url-changes.download' => ['urlChange' => $urlChange->id],
+            'admin.site-settings.article-permalink.migration-map' => ['change_id' => $urlChange->id],
             'admin.articles.edit' => ['articleId' => $article->id],
             'admin.articles.ai-quality.status' => ['articleId' => $article->id],
             'admin.articles.ai-quality.optimization.candidate' => [
@@ -426,6 +512,8 @@ class AdminUiV3FullPageSmokeTest extends TestCase
             'admin.ai-models.edit' => ['modelId' => $model->id],
             'admin.ai-source-providers.edit' => ['providerId' => $sourceProvider->id],
             'admin.ai-prompts.edit' => ['promptId' => $prompt->id],
+            'admin.ai-prompts.test-options' => ['promptId' => $prompt->id, 'kind' => 'knowledge'],
+            'admin.ai-prompts.tests.show' => ['promptId' => $prompt->id, 'runId' => '01987f84-7f01-7000-8000-000000000104'],
             'admin.admin-users.edit' => ['adminId' => $admin->id],
             'admin.articles.batch.export-markdown.download' => [
                 'exportToken' => str_repeat('A', 40),
@@ -436,9 +524,13 @@ class AdminUiV3FullPageSmokeTest extends TestCase
             'admin.authors.edit' => ['authorId' => $author->id],
             'admin.categories.edit' => ['categoryId' => $category->id],
             'admin.distribution.article.edit' => ['distributionId' => $distribution->id],
+            'admin.distribution.city-subsites.show' => ['citySubsite' => $citySubsite->id],
+            'admin.subsite-contents.articles.edit' => ['item' => $citySubsiteArticle->id],
+            'admin.subsite-contents.intros.edit' => ['subsite' => $citySubsite->id],
             'admin.distribution.delete' => ['channelId' => $channel->id],
             'admin.distribution.edit' => ['channelId' => $channel->id],
             'admin.distribution.hosted-sites.edit' => ['hostedSite' => $hostedChannel->id],
+            'admin.distribution.hosted-sites.article-permalink.migration-map' => ['hostedSite' => $hostedChannel->id, 'change_id' => $hostedUrlChange->id],
             'admin.distribution.hosted-sites.show' => ['hostedSite' => $hostedChannel->id],
             'admin.distribution.show' => ['channelId' => $channel->id],
             'admin.distribution.sync-settings.preview' => ['channelId' => $channel->id],
@@ -460,6 +552,8 @@ class AdminUiV3FullPageSmokeTest extends TestCase
             'admin.leads.show' => ['submissionId' => $lead->id],
             'admin.manual-publications.edit' => ['manualPublicationId' => $publication->id],
             'admin.manual-publications.show' => ['manualPublicationId' => $publication->id],
+            'admin.projects.show' => ['project' => $managedProject->id],
+            'admin.projects.edit' => ['project' => $managedProject->id],
             'admin.site-settings.theme-replications.show' => ['replicationId' => $replicationId],
             'admin.site-settings.theme-replications.package' => ['replicationId' => $replicationId],
             'admin.site-settings.theme-replications.preview' => ['replicationId' => $replicationId, 'page' => 'home'],
@@ -467,6 +561,17 @@ class AdminUiV3FullPageSmokeTest extends TestCase
             'admin.system-updates.backups.show' => ['backupUuid' => $backup->backup_uuid],
             'admin.system-updates.runs.show' => ['runUuid' => $run->run_uuid],
             'admin.tasks.edit' => ['taskId' => $task->id],
+            'admin.topics.articles' => ['topic' => $topic->id, 'form_key' => 'ui-v3-topic-review'],
+            'admin.topics.edit' => ['topic' => $topic->id],
+            'admin.topics.preview' => ['topic' => $topic->id],
+            'admin.topics.history' => ['topic' => $topic->id],
+            'admin.topics.revisions.preview' => ['topic' => $topic->id, 'revision' => $revision->id],
+            'admin.topics.paths.edit' => ['topic' => $topic->id],
+            'admin.topics.batches.show' => ['batch' => $batch->id],
+            'admin.topics.batches.status' => ['batch' => $batch->id],
+            'admin.topics.runs.show' => ['run' => $topicRun->id],
+            'admin.topics.runs.status' => ['run' => $topicRun->id],
+
             'admin.title-libraries.ai-generate' => ['libraryId' => $titleLibrary->id],
             'admin.title-libraries.ai-generate.status' => ['libraryId' => $titleLibrary->id, 'runId' => $titleGenerationRun->id],
             'admin.title-libraries.detail' => ['libraryId' => $titleLibrary->id],

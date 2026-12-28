@@ -399,6 +399,7 @@ class AiModelController extends Controller
             $modelName = trim($snapshot->providerModelId);
             $isGemini = $snapshot->gemini;
             $usesOpenAiResponses = $snapshot->usesOpenAiResponses;
+            $isVolcengineMultimodal = $snapshot->volcengineMultimodal;
 
             if ($endpoint === '') {
                 return $this->modelTestResponse(
@@ -485,9 +486,8 @@ class AiModelController extends Controller
                 }
                 $reservation = null;
 
-                $workspaceConnection = $request->boolean('workspace_check')
-                    ? $this->workspaceConnectionStatus->forAdmin(Admin::query()->findOrFail($snapshot->adminId))
-                    : null;
+                $workspaceConnection = $this->workspaceConnectionStatus
+                    ->forAdmin(Admin::query()->findOrFail($snapshot->adminId));
 
                 return $this->modelTestResponse(
                     true,
@@ -497,7 +497,7 @@ class AiModelController extends Controller
                     (string) $result['endpoint'],
                     (int) $result['http_status'],
                     [
-                        'workspace_ready' => $workspaceConnection['ready'] ?? true,
+                        'workspace_ready' => $workspaceConnection['ready'],
                         'workspace_connection' => $workspaceConnection,
                         'readiness_status' => (string) $result['readiness_status'],
                         'readiness_profile' => (array) $result['profile'],
@@ -515,7 +515,7 @@ class AiModelController extends Controller
                 ? $request->withHeaders(['x-goog-api-key' => $apiKey])
                 : $request->withToken($apiKey);
 
-            $testPayload = $this->buildTestPayload($modelName, $modelType, $isGemini, $usesOpenAiResponses);
+            $testPayload = $this->buildTestPayload($modelName, $modelType, $isGemini, $usesOpenAiResponses, $isVolcengineMultimodal);
             $response = $this->safeHttp->post(
                 $request,
                 $endpoint,
@@ -555,7 +555,7 @@ class AiModelController extends Controller
                 );
             }
 
-            if (! $this->isValidTestResponse($json, $modelType, $isGemini, $usesOpenAiResponses)) {
+            if (! $this->isValidTestResponse($json, $modelType, $isGemini, $usesOpenAiResponses, $isVolcengineMultimodal)) {
                 $usageSession->discarded('direct.p1', 'ai_provider_response_invalid', $json['usage'] ?? null);
                 if ($reservation instanceof AiUsageReservation) {
                     $this->recordModelTestAttempt($reservation);
@@ -961,7 +961,8 @@ class AiModelController extends Controller
         string $modelName,
         string $modelType,
         bool $isGemini = false,
-        bool $usesOpenAiResponses = false
+        bool $usesOpenAiResponses = false,
+        bool $isVolcengineMultimodal = false
     ): array {
         if ($isGemini) {
             if ($modelType === 'embedding') {
@@ -1005,6 +1006,15 @@ class AiModelController extends Controller
             ];
         }
 
+        if ($modelType === 'embedding' && $isVolcengineMultimodal) {
+            return [
+                'model' => $modelName,
+                'input' => [
+                    ['type' => 'text', 'text' => 'GEOFlow embedding connection test'],
+                ],
+            ];
+        }
+
         if ($modelType === 'embedding') {
             return [
                 'model' => $modelName,
@@ -1034,7 +1044,8 @@ class AiModelController extends Controller
         mixed $json,
         string $modelType,
         bool $isGemini = false,
-        bool $usesOpenAiResponses = false
+        bool $usesOpenAiResponses = false,
+        bool $isVolcengineMultimodal = false
     ): bool {
         if (! is_array($json)) {
             return false;
@@ -1058,6 +1069,13 @@ class AiModelController extends Controller
             }
 
             return false;
+        }
+
+        if ($modelType === 'embedding' && $isVolcengineMultimodal) {
+            $vector = data_get($json, 'data.embedding');
+
+            return is_array($vector) && array_is_list($vector) && $vector !== []
+                && array_all($vector, static fn (mixed $value): bool => is_int($value) || (is_float($value) && is_finite($value)));
         }
 
         if ($modelType === 'embedding') {

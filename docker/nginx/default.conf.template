@@ -8,6 +8,13 @@ map "${GEOFLOW_NGINX_PUBLIC_PORT}" $geoflow_forwarded_port {
 
 limit_req_zone $binary_remote_addr zone=geoflow_hosted_surface:10m rate=30r/s;
 
+map $uri $geoflow_video_ip {
+    default "";
+    ~*^/themes/[A-Za-z0-9_-]+/.+\.(?:mp4|webm|ogv)$ $binary_remote_addr;
+}
+limit_req_zone $geoflow_video_ip zone=geoflow_video_requests:10m rate=2r/s;
+limit_conn_zone $geoflow_video_ip zone=geoflow_video_connections:10m;
+
 map $geoflow_forwarded_proto $geoflow_https {
     default "";
     https on;
@@ -23,6 +30,11 @@ server {
 server {
     listen 80;
     server_name ${GEOFLOW_NGINX_PRIMARY_HOST} ${GEOFLOW_NGINX_PRIMARY_ALIASES};
+
+    limit_req zone=geoflow_video_requests burst=10 nodelay;
+    limit_req_status 429;
+    limit_conn geoflow_video_connections 4;
+    limit_conn_status 429;
 
     include /etc/nginx/snippets/geoflow-app.conf;
 
@@ -59,11 +71,12 @@ server {
     }
 
     location ^~ /themes/ {
-        if ($uri !~* "^/themes/[A-Za-z0-9_-]+/.+[.](css|js|jpg|jpeg|gif|png|svg|ico|webp|avif|ttf|otf|woff|woff2)$") { return 404; }
+        if ($uri !~* "^/themes/[A-Za-z0-9_-]+/.+[.](css|js|jpg|jpeg|gif|png|svg|ico|webp|avif|ttf|otf|woff|woff2|mp4|webm|ogv)$") { return 404; }
         if ($uri ~ "(?:^|/)[.]") { return 404; }
         access_log off;
         add_header X-Content-Type-Options nosniff always;
         add_header Access-Control-Allow-Origin "*";
+        add_header Cache-Control "public, max-age=300";
         try_files $uri /index.php?$query_string;
     }
 
@@ -80,11 +93,16 @@ server {
 
     location / {
         add_header Cache-Control "no-store" always;
+        # 本级 add_header 会覆盖上级的安全响应头，上传文件等静态资源需要在这里重新声明。
+        add_header X-Content-Type-Options nosniff always;
+        add_header X-Frame-Options SAMEORIGIN always;
+        add_header Referrer-Policy strict-origin-when-cross-origin always;
         try_files $uri $uri/ /index.php?$query_string;
     }
 
     # Reverb is intentionally available only through the primary site entrance.
-    location ~ ^/reverb/(app|apps)/ {
+    # 只代理浏览器 WebSocket 握手（/reverb/app/）。/reverb/apps/ 是服务端发布与管理 API，仅限内网直连 reverb 容器。
+    location ^~ /reverb/app/ {
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection "upgrade";
@@ -104,8 +122,13 @@ server {
 server {
     listen 80;
     server_name *.${GEOFLOW_NGINX_HOSTED_ROOT_DOMAIN};
+    server_name ${GEOFLOW_NGINX_CITY_SUBSITE_WILDCARDS};
 
     limit_req zone=geoflow_hosted_surface burst=60 nodelay;
+    limit_req zone=geoflow_video_requests burst=10 nodelay;
+    limit_req_status 429;
+    limit_conn geoflow_video_connections 4;
+    limit_conn_status 429;
 
     # Every hosted request resolves its Host and lifecycle state in Laravel first.
     location / {
@@ -117,5 +140,36 @@ server {
 
     location ~ ^/(?:geo_admin|api|horizon|reverb|broadcasting|up|telescope|_debugbar)(?:/|$) {
         return 404;
+    }
+}
+
+# Container-only entrance for DeepSeek Harness callbacks. Never publish this port.
+server {
+    listen 8081;
+    server_name _;
+    resolver 127.0.0.11 valid=10s ipv6=off;
+    client_max_body_size 64m;
+
+    location / {
+        return 404;
+    }
+
+    location ^~ /internal/ai-harness/ {
+        include fastcgi_params;
+        fastcgi_param SCRIPT_FILENAME /var/www/html/public/index.php;
+        fastcgi_param SCRIPT_NAME /index.php;
+        fastcgi_param DOCUMENT_ROOT /var/www/html/public;
+        # Laravel only accepts configured hostnames, so callbacks run as the primary site.
+        fastcgi_param HTTP_HOST "${GEOFLOW_NGINX_PRIMARY_HOST}";
+        fastcgi_param HTTP_X_FORWARDED_HOST "${GEOFLOW_NGINX_PRIMARY_HOST}";
+        fastcgi_param HTTP_X_FORWARDED_FOR $remote_addr;
+        fastcgi_param HTTP_X_FORWARDED_PROTO $geoflow_forwarded_proto;
+        fastcgi_param HTTP_X_FORWARDED_PORT $geoflow_forwarded_port;
+        fastcgi_param HTTPS $geoflow_https if_not_empty;
+        fastcgi_connect_timeout 1s;
+        fastcgi_read_timeout 300;
+        fastcgi_buffering off;
+        set $php_upstream app:9000;
+        fastcgi_pass $php_upstream;
     }
 }

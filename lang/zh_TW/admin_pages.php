@@ -1,6 +1,23 @@
 <?php
 
 return [
+    'topics' => '專題管理',
+    'topic_create' => '新增專題',
+    'topic_articles' => '選擇專題文章',
+    'topic_settings' => '專題設定',
+    'topic_batch_create' => '批次新增專題',
+    'topic_batch_detail' => '專題批次詳情',
+    'topic_run_detail' => '專題產生記錄',
+    'topic_path' => '專題位址',
+    'topic_edit' => '編輯專題',
+    'topic_preview' => '專題預覽',
+    'topic_history' => '專題版本歷史',
+    'topic_revision_preview' => '專題版本預覽',
+
+    'projects' => '專案管理',
+    'project_create' => '新建專案',
+    'project_detail' => '專案詳情',
+    'project_edit' => '編輯專案',
     'ai_workspace' => 'AI 工作台',
     'operations_dashboard' => '營運工作台',
     'analytics' => '資料中心',
@@ -9,6 +26,7 @@ return [
     'ai_visibility' => 'AI 可見性',
     'lead_analytics' => '線索分析',
     'distribution_analytics' => '分發分析',
+    'link_pool' => '內鏈投放',
     'tasks' => '任務管理',
     'task_workers' => 'Worker 監控',
     'task_jobs' => '任務記錄',
@@ -107,5 +125,11 @@ return [
     'admin_user_edit' => '編輯管理員',
     'activity_logs' => '操作日誌',
     'api_tokens' => 'API Token',
+    'city_subsites' => '城市分站',
+    'city_subsite_settings' => '城市分站規則與泛解析設定',
+    'city_subsite_detail' => '城市分站詳情',
+    'subsite_contents' => '分站內容',
+    'subsite_content_edit' => '編輯分站文章',
+    'subsite_intro_edit' => '編輯城市介紹',
     'not_found' => '頁面不存在',
 ];

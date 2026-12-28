@@ -1,10 +1,27 @@
 <?php
 
 return [
+    'topics' => 'Gestão de temas',
+    'topic_create' => 'Criar tema',
+    'topic_articles' => 'Selecionar artigos do tema',
+    'topic_settings' => 'Configurações de temas',
+    'topic_batch_create' => 'Criar lote de temas',
+    'topic_batch_detail' => 'Detalhes do lote de temas',
+    'topic_run_detail' => 'Geração do tema',
+    'topic_path' => 'URL do tema',
+    'topic_edit' => 'Editar tema',
+    'topic_preview' => 'Visualizar tema',
+    'topic_history' => 'Histórico de versões do tema',
+    'topic_revision_preview' => 'Visualizar versão do tema',
+
     'theme_package_upload' => 'Importar tema',
     'theme_package_inspection' => 'Verificar pacote de tema',
     'theme_package_preview' => 'Visualizar tema',
 
+    'projects' => 'Projetos',
+    'project_create' => 'Criar projeto',
+    'project_detail' => 'Detalhes do projeto',
+    'project_edit' => 'Editar projeto',
     'ai_workspace' => 'Espaço de IA',
     'operations_dashboard' => 'Operações',
     'analytics' => 'Central de dados',
@@ -13,6 +30,7 @@ return [
     'ai_visibility' => 'Visibilidade em IA',
     'lead_analytics' => 'Análise de leads',
     'distribution_analytics' => 'Análise de distribuição',
+    'link_pool' => 'Campanhas de links internos',
     'tasks' => 'Gestão de tarefas',
     'task_workers' => 'Monitor de workers',
     'task_jobs' => 'Histórico de tarefas',
@@ -108,5 +126,11 @@ return [
     'admin_user_edit' => 'Editar administrador',
     'activity_logs' => 'Registro de atividades',
     'api_tokens' => 'Tokens de API',
+    'city_subsites' => 'Subsites de cidade',
+    'city_subsite_settings' => 'Regras de subsites de cidade',
+    'city_subsite_detail' => 'Detalhes do subsite de cidade',
+    'subsite_contents' => 'Conteúdo de subsites',
+    'subsite_content_edit' => 'Editar artigo do subsite',
+    'subsite_intro_edit' => 'Editar apresentação da cidade',
     'not_found' => 'Página não encontrada',
 ];

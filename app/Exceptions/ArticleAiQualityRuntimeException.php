@@ -15,6 +15,7 @@ final class ArticleAiQualityRuntimeException extends RuntimeException
         ?Throwable $previous = null,
         private readonly ?int $httpStatus = null,
         private readonly ?string $providerCode = null,
+        private readonly ?int $retryAfterSeconds = null,
         ?string $validationCode = null,
     ) {
         $this->validationCode = is_string($validationCode)
@@ -46,6 +47,11 @@ final class ArticleAiQualityRuntimeException extends RuntimeException
     public function providerCode(): ?string
     {
         return $this->providerCode;
+    }
+
+    public function retryAfterSeconds(): ?int
+    {
+        return $this->retryAfterSeconds;
     }
 
     public function validationCode(): ?string

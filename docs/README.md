@@ -4,6 +4,7 @@
 
 ## 安装与升级
 
+- [3.3.1 升级说明](deployment/GEOFLOW_V3_3_1_UPGRADE.md) · [English guide](deployment/GEOFLOW_V3_3_1_UPGRADE_en.md)：安全与稳定性更新，标准 Docker 从 3.2.1 或 3.3.0 源码升级。
 - [3.1 升级说明](deployment/GEOFLOW_V3_1_UPGRADE.md) · [English instructions](deployment/GEOFLOW_V3_1_UPGRADE_en.md)：配套 Updater 0.4.0、旧版后台的首次升级、未受管站点桥接及维护窗口。
 - [3.0 升级教程](deployment/GEOFLOW_V3_UPGRADE.md)：版本选择、备份、普通 Compose 升级、Updater 接管、数据回填、验收和故障恢复。
 - [蓝绿部署与自动迁移教程](blue-green-deployment-usage.md) · [English tutorial](blue-green-deployment-usage_en.md)：签名安装、旧站接管、后台与 CLI 升级、备份和恢复；适用发布版本见教程开头。
@@ -14,11 +15,22 @@
 
 ## 管理与运营
 
+- [知识文档导入](knowledge-import.md)：支持格式、OCR 要求及上传和解析限制。
 - [AI 质检运行手册](ai-quality-inspection-runbook.md)。
 - [管理员 AI 模型隔离与共享](admin-ai-config-sharing-runbook.md)。
 - [AI 工作台与系统帮助](ai-workspace-runbook.md)。
+- [平台网页人工辅助发布](distribution/platform-web-assisted-publishing.md)。
+- [AI 可见性专题与词云](ai-visibility-operations.md)。
+- [图片备注与智能配图](image-library-remarks.md)。
+- [出站代理与 WAF 目标访问](operations/outbound-egress-proxy.md)。
 - [Chrome 运营助手](browser-operations-runbook.md)。
 - [GEOFlow CLI](GEOFLOW_CLI.md) · [CLI English guide](GEOFLOW_CLI_en.md)。
+
+## 开发与集成方案
+
+- [GEOFlow 原生 MCP 与 ChatGPT 接入方案](plans/chatgpt-mcp-management-rfc.md)：维护者已批准文档方案并进入实施准备；单仓库、每实例授权、共享管理服务，包含 D01+D02 最小读取交接。仅交付文档，运行接入仍待实现。
+- [原生 MCP 方案复核报告](reviews/chatgpt-mcp-management-review.md)：2026-10-25 按固定源码基线复查 20 项风险与缺口，含现有工作流版本/收据复用、OAuth 身份及恢复边界。
+- [原生 MCP 实施与验收清单](plans/chatgpt-mcp-management-acceptance.md)：80 项运行验收全部 NOT_RUN；文档一致性、仓库 CI 及未来 MCP 运行验收分别报告。
 
 ## Wiki 与维护者资料
 
