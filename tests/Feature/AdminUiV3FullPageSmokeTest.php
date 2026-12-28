@@ -157,7 +157,7 @@ class AdminUiV3FullPageSmokeTest extends TestCase
         $this->assertCount(3, $routesByClassification->get('special', collect()));
         $this->assertCount(3, $routesByClassification->get('redirect', collect()));
         $this->assertCount(6, $routesByClassification->get('download', collect()));
-        $this->assertCount(14, $routesByClassification->get('endpoint', collect()));
+        $this->assertCount(15, $routesByClassification->get('endpoint', collect()));
 
         $this->get(route('admin.login'))
             ->assertOk()
@@ -423,6 +423,7 @@ class AdminUiV3FullPageSmokeTest extends TestCase
                 'articleId' => $article->id,
                 'runId' => $optimizationRun->id,
             ],
+            'admin.articles.wechatsync-payload' => ['articleId' => $article->id],
             'admin.ai-models.edit' => ['modelId' => $model->id],
             'admin.ai-source-providers.edit' => ['providerId' => $sourceProvider->id],
             'admin.ai-prompts.edit' => ['promptId' => $prompt->id],

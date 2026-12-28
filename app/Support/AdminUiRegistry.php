@@ -367,7 +367,7 @@ final class AdminUiRegistry
             'endpoint' => [
                 'admin.recent.index',
                 'admin.articles.ai-quality.status', 'admin.articles.ai-quality.optimization.candidate',
-                'admin.articles.editor.titles',
+                'admin.articles.editor.titles', 'admin.articles.wechatsync-payload',
                 'admin.distribution.sync-settings*.preview',
                 'admin.enterprise-knowledge.status', 'admin.site-settings.theme-replications.status',
                 'admin.system-updates.runs.status', 'admin.tasks.health', 'admin.url-import.status',

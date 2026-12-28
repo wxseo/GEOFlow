@@ -43,6 +43,54 @@ class ArticleEditorAssetController extends Controller
         ]);
     }
 
+    public function wechatsyncPayload(Request $request, int $articleId, WeChatArticleHtmlExporter $exporter): JsonResponse
+    {
+        $article = Article::query()->whereKey($articleId)->firstOrFail();
+        $origin = rtrim($request->getSchemeAndHttpHost(), '/');
+        $rawMarkdown = (string) ($article->content ?? '');
+
+        $markdown = preg_replace(
+            '/(!\[[^\]]*\]\()(\/(?!\/)[^)\s]+)(\))/u',
+            '$1'.$origin.'$2$3',
+            $rawMarkdown
+        ) ?? $rawMarkdown;
+
+        $html = $exporter->toHtml($markdown);
+        if ($html === '') {
+            return response()->json([
+                'message' => __('admin.article_editor.copy.empty'),
+            ], 422);
+        }
+
+        $html = preg_replace(
+            '/(<img\b[^>]*\bsrc=["\'])(\/(?!\/)[^"\']+)(["\'])/iu',
+            '$1'.$origin.'$2$3',
+            $html
+        ) ?? $html;
+
+        $thumb = '';
+        if (preg_match('/<img\b[^>]*\bsrc=["\'](https?:\/\/[^"\']+)["\']/iu', $html, $imgMatch)) {
+            $thumb = (string) $imgMatch[1];
+        }
+
+        $desc = trim((string) ($article->excerpt ?? ''));
+        if ($desc === '') {
+            $desc = trim((string) ($article->meta_description ?? ''));
+        }
+        if ($desc === '') {
+            $desc = mb_substr($exporter->toPlainText($html), 0, 140);
+        }
+
+        return response()->json([
+            'article_id' => (int) $article->id,
+            'title' => (string) $article->title,
+            'desc' => $desc,
+            'content' => $html,
+            'markdown' => $markdown,
+            'thumb' => $thumb,
+        ]);
+    }
+
     public function uploadImage(Request $request, int $articleId): JsonResponse
     {
         $article = Article::query()->whereKey($articleId)->firstOrFail();

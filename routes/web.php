@@ -319,6 +319,9 @@ Route::prefix($adminPrefix)->name('admin.')->middleware(['admin.locale'])->group
                 ->middleware('throttle:admin-sensitive')
                 ->name('trash.empty');
             Route::post('editor/wechat-html', [ArticleEditorAssetController::class, 'exportWeChatHtml'])->name('editor.wechat-html');
+            Route::get('{articleId}/wechatsync-payload', [ArticleEditorAssetController::class, 'wechatsyncPayload'])
+                ->name('wechatsync-payload')
+                ->whereNumber('articleId');
             Route::get('editor/titles', [ArticleEditorAssistantController::class, 'titles'])->name('editor.titles');
             Route::post('editor/generate', [ArticleEditorAssistantController::class, 'generate'])->middleware('throttle:10,1')->name('editor.generate');
             Route::get('create', [ArticleController::class, 'create'])->name('create');

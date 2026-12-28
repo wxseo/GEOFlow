@@ -163,7 +163,7 @@ final class EnterpriseKnowledgeBrandContextResolver
         }
 
         return collect($links)
-            ->map(static fn (string $link): string => rtrim($link, ".,;:!?，。；：！？、"))
+            ->map(static fn (string $link): string => rtrim($link, '.,;:!?，。；：！？、'))
             ->filter(static fn (string $link): bool => filter_var($link, FILTER_VALIDATE_URL) !== false)
             ->unique()
             ->take(10)
@@ -218,6 +218,6 @@ final class EnterpriseKnowledgeBrandContextResolver
             return $content;
         }
 
-        return rtrim(mb_substr($content, 0, $maxChars, 'UTF-8'))."…";
+        return rtrim(mb_substr($content, 0, $maxChars, 'UTF-8')).'…';
     }
 }
