@@ -46,9 +46,10 @@ RUN npm ci --no-audit --no-fund
 
 COPY resources ./resources
 COPY public ./public
+COPY packages/geoflow-harness ./packages/geoflow-harness
 COPY vite.config.js ./
 
-RUN npm run build
+RUN npm run build && npm run build:harness
 
 FROM ${PHP_FPM_IMAGE}
 
@@ -155,7 +156,9 @@ COPY docker/baota/redis.conf /etc/geoflow/redis.conf
 COPY docker/baota/entrypoint.sh /usr/local/bin/geoflow-baota-entrypoint
 
 COPY --from=vendor /app /var/www/html
+COPY --from=assets /usr/local/bin/node /usr/local/bin/node
 COPY --from=assets /app/public/build /var/www/html/public/build
+COPY --from=assets /app/packages/geoflow-harness/dist /var/www/html/packages/geoflow-harness/dist
 
 RUN chmod +x /usr/local/bin/geoflow-baota-entrypoint \
     && rm -rf /var/www/html/storage \

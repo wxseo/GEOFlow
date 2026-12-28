@@ -463,6 +463,10 @@ Route::prefix($adminPrefix)->name('admin.')->middleware(['admin.locale'])->group
             Route::get('/', [ArticleController::class, 'index'])
                 ->middleware('admin.permission:articles.view')
                 ->name('index');
+            Route::get('{articleId}/wechatsync-payload', [ArticleEditorAssetController::class, 'wechatsyncPayload'])
+                ->middleware('admin.permission:articles.view')
+                ->name('wechatsync-payload')
+                ->whereNumber('articleId');
             Route::middleware('admin.permission:articles.manage')->group(function () {
                 Route::post('batch/update-status', [ArticleController::class, 'batchUpdateStatus'])->name('batch.update-status');
                 Route::post('batch/update-review', [ArticleController::class, 'batchUpdateReview'])->name('batch.update-review');

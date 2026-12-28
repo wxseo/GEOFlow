@@ -1186,6 +1186,15 @@
                                         <i data-lucide="copy-check" class="mr-1.5 h-4 w-4"></i>
                                         {{ __('admin.article_editor.wechat.button') }}
                                     </button>
+                                    <button
+                                        type="button"
+                                        id="article-editor-wechatsync"
+                                        class="inline-flex items-center rounded-md border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-700 shadow-sm hover:border-indigo-300 hover:bg-indigo-100 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-60"
+                                        title="调用 Chrome 文章同步助手 (Wechatsync) 一键分发至 CSDN / 百家号 / 知乎 / 公众号"
+                                    >
+                                        <i data-lucide="share-2" class="mr-1.5 h-4 w-4"></i>
+                                        同步到多平台
+                                    </button>
                                 </div>
                             </div>
                             <p class="mt-2 text-sm text-gray-600">{{ __('admin.article_editor.editor_desc') }}</p>
@@ -1843,6 +1852,7 @@
             const statusNode = document.getElementById('article-image-status');
             const copyMarkdownButton = document.getElementById('article-editor-copy-markdown');
             const copyWechatHtmlButton = document.getElementById('article-editor-copy-wechat-html');
+            const wechatSyncButton = document.getElementById('article-editor-wechatsync');
             const uploadOriginalButton = document.getElementById('article-image-upload-original');
             const uploadCroppedButton = document.getElementById('article-image-upload-cropped');
             const quickImageInput = document.getElementById('article-editor-quick-image-input');
@@ -2241,6 +2251,72 @@
                 }
             }
 
+            async function syncWithWechatSync() {
+                const markdown = getEditorMarkdown();
+                textarea.value = markdown;
+                const titleInput = document.getElementById('title');
+                const excerptInput = document.getElementById('excerpt');
+                const metaDescInput = document.getElementById('meta_description');
+                const title = String(titleInput?.value || '').trim();
+                const desc = String(excerptInput?.value || metaDescInput?.value || '').trim();
+
+                if (!title) {
+                    showEditorTip('请先填写文章标题后再同步。');
+                    return;
+                }
+                if (!markdown.trim()) {
+                    showEditorTip(messages.copyEmpty);
+                    return;
+                }
+                if (!wechatHtmlUrl || !window.GeoFlowWechatSync) {
+                    showEditorTip('同步组件尚未就绪，请刷新重试。');
+                    return;
+                }
+
+                const originalHtml = wechatSyncButton?.innerHTML || '';
+                if (wechatSyncButton) {
+                    wechatSyncButton.disabled = true;
+                    wechatSyncButton.setAttribute('aria-busy', 'true');
+                    wechatSyncButton.innerHTML = '<i data-lucide="loader-2" class="mr-1.5 h-4 w-4 animate-spin"></i>准备同步...';
+                    window.GeoFlowAdminUi?.refreshIcons?.(wechatSyncButton);
+                }
+
+                try {
+                    const response = await fetch(wechatHtmlUrl, {
+                        method: 'POST',
+                        headers: {
+                            'Accept': 'application/json',
+                            'Content-Type': 'application/json',
+                            'X-CSRF-TOKEN': csrfToken,
+                            'X-Requested-With': 'XMLHttpRequest',
+                        },
+                        body: JSON.stringify({ content: markdown }),
+                    });
+                    const payload = await response.json().catch(function () {
+                        return {};
+                    });
+                    if (!response.ok || !payload.html) {
+                        throw new Error(payload.message || messages.wechatFailed);
+                    }
+
+                    await window.GeoFlowWechatSync.syncPayload({
+                        title: title,
+                        desc: desc || String(payload.plain || '').slice(0, 140),
+                        content: String(payload.html),
+                        markdown: markdown,
+                    });
+                } catch (error) {
+                    showEditorTip(error.message || '调用文章同步助手失败');
+                } finally {
+                    if (wechatSyncButton) {
+                        wechatSyncButton.disabled = false;
+                        wechatSyncButton.removeAttribute('aria-busy');
+                        wechatSyncButton.innerHTML = originalHtml;
+                        window.GeoFlowAdminUi?.refreshIcons?.(wechatSyncButton);
+                    }
+                }
+            }
+
             function hideContextMenu() {
                 if (contextMenu) {
                     contextMenu.hidden = true;
@@ -2589,6 +2665,7 @@
 
             copyMarkdownButton?.addEventListener('click', copyArticleMarkdown);
             copyWechatHtmlButton?.addEventListener('click', copyWeChatHtml);
+            wechatSyncButton?.addEventListener('click', syncWithWechatSync);
 
             document.addEventListener('click', function (event) {
                 if (!contextMenu || contextMenu.hidden) {
@@ -2660,4 +2737,5 @@
             });
         })();
     </script>
+    @include('admin.articles.partials.wechatsync-bridge')
 @endpush

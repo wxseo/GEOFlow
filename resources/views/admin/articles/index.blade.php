@@ -712,6 +712,14 @@
                                             <a href="{{ route('admin.articles.edit', ['articleId' => (int) $article->id]) }}" class="text-green-600 hover:text-green-800" title="{{ __('admin.button.edit') }}">
                                                 <i data-lucide="edit" class="w-4 h-4"></i>
                                             </a>
+                                            <button
+                                                type="button"
+                                                onclick="window.GeoFlowWechatSync?.syncArticleByUrl('{{ \App\Support\AdminWeb::routePath('admin.articles.wechatsync-payload', ['articleId' => (int) $article->id]) }}', this)"
+                                                class="text-indigo-600 hover:text-indigo-800"
+                                                title="同步到多平台 (Wechatsync)"
+                                            >
+                                                <i data-lucide="share-2" class="w-4 h-4"></i>
+                                            </button>
                                             @if($canCreateManualPublication && in_array((string) $article->review_status, ['approved', 'auto_approved'], true))
                                                 <a href="{{ route('admin.manual-publications.create', ['article_id' => (int) $article->id]) }}" class="text-purple-600 hover:text-purple-800" title="{{ __('admin.manual_publications.article_action') }}">
                                                     <i data-lucide="send" class="w-4 h-4"></i>
@@ -1081,4 +1089,5 @@
             @include('admin.articles._batch-submit')
         });
     </script>
+    @include('admin.articles.partials.wechatsync-bridge')
 @endpush
