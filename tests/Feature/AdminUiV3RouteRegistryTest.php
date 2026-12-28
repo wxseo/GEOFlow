@@ -120,6 +120,7 @@ class AdminUiV3RouteRegistryTest extends TestCase
         $this->assertSame('redirect', $registry->routeClassification('admin.security-settings.index'));
         $this->assertSame('endpoint', $registry->routeClassification('admin.tasks.health'));
         $this->assertSame('endpoint', $registry->routeClassification('admin.articles.ai-quality.status'));
+        $this->assertSame('endpoint', $registry->routeClassification('admin.articles.wechatsync-payload'));
         $this->assertSame('endpoint', $registry->routeClassification('admin.recent.index'));
         $this->assertSame('endpoint', $registry->routeClassification('admin.ai-workspace.conversations.show'));
         $this->assertSame('download', $registry->routeClassification('admin.system-updates.updater.download'));

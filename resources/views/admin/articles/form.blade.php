@@ -2252,7 +2252,7 @@
             }
 
             async function syncWithWechatSync() {
-                const markdown = getEditorMarkdown();
+                const markdown = getCurrentMarkdown();
                 textarea.value = markdown;
                 const titleInput = document.getElementById('title');
                 const excerptInput = document.getElementById('excerpt');

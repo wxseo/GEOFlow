@@ -464,6 +464,61 @@ class AdminArticlesPageTest extends TestCase
         $this->assertStringNotContainsString('<script', $html);
     }
 
+    public function test_admin_can_load_wechatsync_payload_with_absolute_asset_urls(): void
+    {
+        $admin = Admin::query()->create([
+            'username' => 'articles_wechatsync_payload_admin',
+            'password' => 'secret-123',
+            'email' => 'articles-wechatsync-payload@example.com',
+            'display_name' => 'Articles Wechatsync Payload Admin',
+            'role' => 'admin',
+            'status' => 'active',
+        ]);
+        $category = Category::query()->create([
+            'name' => '多平台同步分类',
+            'slug' => 'wechatsync-category',
+        ]);
+        $author = Author::query()->create([
+            'name' => 'GEOFlow',
+        ]);
+        $task = Task::query()->create([
+            'name' => '多平台同步任务',
+        ]);
+        $article = Article::query()->create([
+            'title' => '多平台同步文章',
+            'slug' => 'wechatsync-article',
+            'excerpt' => '用于验证多平台同步的摘要。',
+            'content' => "## 小节\n\n正文 **重点**\n\n![封面](/storage/images/cover.png)",
+            'category_id' => $category->id,
+            'author_id' => $author->id,
+            'task_id' => $task->id,
+            'status' => 'draft',
+            'review_status' => 'pending',
+        ]);
+
+        $response = $this->actingAs($admin, 'admin')
+            ->getJson(route('admin.articles.wechatsync-payload', ['articleId' => (int) $article->id]));
+
+        $response->assertOk()
+            ->assertJsonPath('article_id', (int) $article->id)
+            ->assertJsonPath('title', '多平台同步文章')
+            ->assertJsonPath('desc', '用于验证多平台同步的摘要。')
+            ->assertJsonPath('thumb', 'http://localhost/storage/images/cover.png');
+
+        $markdown = (string) $response->json('markdown');
+        $this->assertStringContainsString('![封面](http://localhost/storage/images/cover.png)', $markdown);
+
+        $content = (string) $response->json('content');
+        $this->assertStringContainsString('data-geoflow-export="wechat-article"', $content);
+        $this->assertStringContainsString('src="http://localhost/storage/images/cover.png"', $content);
+    }
+
+    public function test_guest_cannot_load_wechatsync_payload(): void
+    {
+        $this->get(route('admin.articles.wechatsync-payload', ['articleId' => 1]))
+            ->assertRedirect(route('admin.login'));
+    }
+
     public function test_admin_can_upload_article_editor_image_and_receive_markdown(): void
     {
         Storage::fake('public');

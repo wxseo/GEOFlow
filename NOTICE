@@ -25,3 +25,11 @@ DeepSeek Harness Desktop 2.0.2
 Copyright (c) 2026 Anywhere Labs
 Licensed under the MIT License. The complete license text is available at
 docs/licenses/deepseek-harness-desktop-MIT.txt.
+
+The admin article editor multi-platform sync integration bundles the
+Wechatsync article sync SDK, redistributed unmodified under
+public/assets/wechatsync.
+
+Wechatsync (wechatsync/Wechatsync)
+Licensed under the GNU General Public License, Version 3. The complete license
+text is available at docs/licenses/wechatsync-GPL-3.0.txt.
