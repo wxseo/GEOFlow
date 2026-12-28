@@ -429,7 +429,7 @@ final class AdminUiRegistry
                 'admin.url-changes.status', 'admin.url-changes.articles',
                 'admin.recent.index',
                 'admin.articles.ai-quality.status', 'admin.articles.ai-quality.optimization.candidate',
-                'admin.articles.editor.titles',
+                'admin.articles.editor.titles', 'admin.articles.wechatsync-payload',
                 'admin.ai-prompts.test-options', 'admin.ai-prompts.test', 'admin.ai-prompts.tests.*',
                 'admin.distribution.sync-settings*.preview',
                 'admin.city-regions.index',
