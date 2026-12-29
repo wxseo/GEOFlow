@@ -136,6 +136,7 @@ chmod 660 "${ENV_FILE}"
 rm -f "${APP_DIR}/.env"
 ln -s "${ENV_FILE}" "${APP_DIR}/.env"
 
+chown redis:redis /run/geoflow
 cp /etc/geoflow/redis.conf /run/geoflow/redis.conf
 if [ -n "${REDIS_PASSWORD:-}" ]; then
   [[ "${REDIS_PASSWORD}" != *[$'\r\n\t ']* ]] || fail 'REDIS_PASSWORD cannot contain whitespace.'
@@ -162,7 +163,7 @@ trap 'exit 143' TERM
 
 log 'Starting PostgreSQL and Redis for application initialization.'
 gosu postgres "${POSTGRES_BIN}/pg_ctl" -D "${PGDATA}" -w start >/dev/null
-redis-server /run/geoflow/redis.conf --daemonize yes --pidfile /run/geoflow/redis-bootstrap.pid
+gosu redis redis-server /run/geoflow/redis.conf --daemonize yes --pidfile /run/geoflow/redis-bootstrap.pid
 
 gosu postgres psql \
   --username=postgres \
@@ -207,6 +208,9 @@ fi
 
 stop_bootstrap_services
 trap - EXIT INT TERM
+
+chown -R redis:redis "${REDIS_DATA_DIR}"
+chown -R www-data:www-data "${STORAGE_DIR}" bootstrap/cache
 
 log 'Initialization complete; starting managed services.'
 exec "$@"
